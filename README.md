@@ -235,6 +235,24 @@ channel webhook), so the channel shows that author rather than "Harmony Bridge
 started a thread". The bot needs Create Public Threads and Send Messages in
 Threads on Discord.
 
+**Forums.** A Discord forum pairs with a Harmony forum (Harmony 1.9.10 or
+later). A post on either side is a post on the other, with its title, its
+first message and its replies; edits, deletes and reactions follow as in
+threads. A post started on Harmony opens on Discord with its first message,
+posted as its Harmony author through the forum's webhook. Tags pair by name:
+each forum gets the tag names the other has, a post carries the tags of the
+same names, and a tag both forums have takes Harmony's moderated setting
+(only members who manage threads apply it). A tag deleted on one side while
+the bridge is stopped comes back from the other side at its next start.
+Locking, closing and pinning a post follow both ways; Discord closing an idle
+post on its own closes nothing on Harmony. A Discord forum paired with a
+Harmony text channel, or with a Harmony before 1.9.10, carries posts as
+threads without tags; a Harmony forum paired with a Discord text channel
+carries posts as threads, and messages outside a thread stay where they were
+written. On Discord the bot needs Manage Threads to lock, close, pin and tag
+posts, and Manage Channels to change the forum's tag list; without them those
+changes stay on their side and the bridge logs it once.
+
 **Moderation.** Deleting a Discord message removes its copy on Harmony,
 including bulk deletes ("purge"). Deleting a Discord person's message on
 Harmony removes it on Discord too, when the bot has the Manage Messages

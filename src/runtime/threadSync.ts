@@ -22,6 +22,14 @@ export interface ThreadAnchor {
 
 type DiscordThreadLike = Pick<AnyThreadChannel, 'id' | 'name' | 'ownerId' | 'type'> & {
   createdTimestamp?: number | null
+  parentId?: string | null
+  parent?: { type?: number } | null
+  appliedTags?: string[]
+}
+
+/** Whether a Discord thread is a forum post (a thread of a GUILD_FORUM). */
+export function isForumPost(thread: { parent?: { type?: number } | null } | null | undefined): boolean {
+  return thread?.parent?.type === ChannelType.GuildForum
 }
 
 /** Discord's epoch, 2015-01-01T00:00:00Z, in Unix ms: a snowflake holds ms since it above bit 22. */
@@ -66,6 +74,10 @@ export interface ThreadSyncDeps {
   discordMessageFor(harmonyMessageId: string, harmonyChannelId: string): Promise<string | null>
   /** Drops a mapping whose Harmony message is gone. */
   forgetHarmonyMessage?(harmonyMessageId: string): void
+  /** Harmony tags for the Harmony post of a Discord forum post (forumSync.ts). */
+  forumPostTags?(thread: DiscordThreadLike, harmonyChannelId: string): Promise<string[]>
+  /** Settles once posts the bridge is creating in the Discord forum `forumId` are paired. */
+  forumPostsSettled?(forumId: string): Promise<void>
   log: { info(msg: string): void; warn(msg: string): void; debug(msg: string): void }
 }
 
@@ -93,6 +105,11 @@ export class ThreadSync {
     this.toDiscord.set(harmonyThreadId, discordThreadId)
   }
 
+  /** Cached Harmony thread of a Discord thread, without a lookup. */
+  knownHarmonyThread(discordThreadId: string): string | undefined {
+    return this.toHarmony.get(discordThreadId)
+  }
+
   /** Cached Discord thread of a Harmony thread, without a lookup. */
   knownDiscordThread(harmonyThreadId: string): string | undefined {
     return this.toDiscord.get(harmonyThreadId)
@@ -112,12 +129,21 @@ export class ThreadSync {
     const cached = this.toHarmony.get(thread.id)
     if (cached) return cached
     return this.once(`d:${thread.id}`, async () => {
+      const post = isForumPost(thread)
+      // A post the bridge is creating for a Harmony thread is paired once its creation settles.
+      if (post && thread.parentId && this.deps.forumPostsSettled) {
+        await this.deps.forumPostsSettled(thread.parentId)
+        const paired = this.toHarmony.get(thread.id)
+        if (paired) return paired
+      }
       const found = await this.deps.harmony.lookupThreadByDiscordId(harmonyChannelId, thread.id)
       if (found) {
         this.remember(thread.id, found.id)
         return found.id
       }
-      let starter = await this.deps.harmonyMessageFor(thread.id, harmonyChannelId)
+      // A forum post's starting message is inside it, under the post's id: the post starts standalone.
+      let starter = post ? null : await this.deps.harmonyMessageFor(thread.id, harmonyChannelId)
+      const appliedTags = post ? await this.deps.forumPostTags?.(thread, harmonyChannelId).catch(() => []) ?? [] : []
       const discordUser = await this.deps.threadStarter?.(thread).catch(() => null) ?? null
       const createdAt = threadCreatedAt(thread)
       // Discord titles a thread on a message from the message. Its Harmony copy names its author;
@@ -130,6 +156,7 @@ export class ThreadSync {
           ...(discordUser ? { discordUser } : {}),
           ...(createdAt ? { createdAt } : {}),
           ...(starterDiscordUserId ? { starterDiscordUserId } : {}),
+          ...(appliedTags.length > 0 ? { appliedTags } : {}),
         })
       }
       let created
@@ -155,7 +182,8 @@ export class ThreadSync {
    * a Harmony thread without a pair gets a new Discord thread; otherwise it answers null (an
    * edit, delete or reaction never creates one). An archived Discord thread is reopened; a
    * locked one is not. `author` is the Harmony thread's creator, whom a new standalone
-   * Discord thread is posted as.
+   * Discord thread is posted as. A Discord forum post starts with its first message, so in a
+   * forum this creates none.
    */
   async discordThreadFor(
     harmonyThreadId: string,
@@ -168,6 +196,7 @@ export class ThreadSync {
       this.deps.log.debug(`Harmony thread ${harmonyThreadId}: Discord channel ${parent?.id} has no threads; not bridged`)
       return null
     }
+    if ((parent as { type?: number }).type === ChannelType.GuildForum) create = false
     const id = this.toDiscord.get(harmonyThreadId) ?? await this.once(`h:${harmonyThreadId}:${create}`, async () => {
       const info = await this.deps.harmony.getThread(harmonyThreadId)
       if (!info) return null

@@ -23,8 +23,10 @@ import {
   type PartialUser,
   type PartialMessage,
   type AnyThreadChannel,
+  type ForumChannel,
 } from 'discord.js'
-import { CAPABILITY, HarmonyClient, HarmonyHttpError, isAuthorOptedOut, isAutomodBlocked, isDiscordMessageTaken, isReplyOutOfScope } from '../HarmonyClient.js'
+import { CAPABILITY, HarmonyClient, HarmonyHttpError, isAuthorOptedOut, isAutomodBlocked, isDiscordMessageTaken, isForumPostRequired, isReplyOutOfScope } from '../HarmonyClient.js'
+import type { HarmonyForum, HarmonyThread } from '../HarmonyClient.js'
 import {
   MessageTranslator,
   collectHarmonyCustomEmoji,
@@ -37,7 +39,15 @@ import {
 import { PermissionSync } from '../PermissionSync.js'
 import { PermissionSyncStore } from '../PermissionSyncStore.js'
 import { BoundedMap } from '../utils/BoundedMap.js'
-import { ThreadSync, isPrivateThread, type ThreadAnchor, type ThreadAuthor } from './threadSync.js'
+import { ThreadSync, isPrivateThread, threadName, type ThreadAnchor, type ThreadAuthor } from './threadSync.js'
+import {
+  ForumSync,
+  isDiscordForum,
+  type DiscordForumLike,
+  type DiscordForumTagLike,
+  type DiscordPostLike,
+  type TagSides,
+} from './forumSync.js'
 import {
   buildDiscordJumpLink,
   formatHarmonyReplyForDiscord,
@@ -280,6 +290,22 @@ interface Delivery {
   discordMessageIds: string[]
   viaWebhook: boolean
   uploadedKeys: string[]
+  /** The Discord forum post the send opened (NewPost). */
+  postId?: string
+}
+
+/** A Discord forum post a Harmony thread's first bridged message opens. */
+interface NewPost {
+  harmonyThreadId: string
+  name: string
+  appliedTags: string[]
+  /** The Harmony thread as read before the post opened: its lock, close and pin follow. */
+  thread: HarmonyThread
+}
+
+/** ForumSync.serialize key of the posts the bridge opens in a Discord forum. */
+function forumPostKey(discordForumId: string): string {
+  return `post:${discordForumId}`
 }
 
 function isRateLimitError(err: unknown): boolean {
@@ -301,6 +327,12 @@ export class BridgeRuntime {
   readonly harmony: HarmonyClient
   /** Discord ↔ Harmony thread pairs (threadSync.ts). */
   readonly threads: ThreadSync
+  /** Forum tags and post state across forum pairs (forumSync.ts). */
+  readonly forums: ForumSync
+  /** Forum pairs whose tag lists were reconciled, as `discord:harmony`. */
+  private readonly forumPairsSeen = new Set<string>()
+  /** Harmony channels that refused a message outside a thread (FORUM_POST_REQUIRED). */
+  private readonly harmonyPostOnly = new Set<string>()
   readonly translator: MessageTranslator
   readonly log: Logger
   readonly hooks: RuntimeHooks
@@ -423,8 +455,11 @@ export class BridgeRuntime {
       threadStarter: thread => this.discordThreadStarter(thread),
       starterMessageAuthor: thread => this.discordStarterMessageAuthor(thread),
       postAnchor: (parent, author) => this.postThreadAnchor(parent, author),
+      forumPostTags: (thread, harmonyChannelId) => this.forumPostTags(thread, harmonyChannelId),
+      forumPostsSettled: forumId => this.forums.idle(forumPostKey(forumId)),
       log: this.log,
     })
+    this.forums = new ForumSync({ harmony: this.harmony, log: this.log, enabled: () => this.harmony.hasCapability(CAPABILITY.forums) })
 
     this.permissionSyncStore = new PermissionSyncStore(opts.permissionStorePath)
     this.permissionSync = new PermissionSync(this.harmony, this.dir, this.permissionSyncStore, this.log)
@@ -684,6 +719,14 @@ export class BridgeRuntime {
     events.on(Events.ThreadCreate, (thread: AnyThreadChannel, newlyCreated: boolean) => {
       if (current() && newlyCreated) void this.onDiscordThreadCreate(thread)
     })
+    events.on(Events.ThreadUpdate, (before: AnyThreadChannel, after: AnyThreadChannel) => {
+      if (current()) void this.onDiscordThreadUpdate(before, after)
+    })
+    events.on(Events.ChannelUpdate, (before: unknown, after: unknown) => {
+      if (current() && isDiscordForum(after as { type?: number })) {
+        void this.onDiscordForumUpdate(before as { availableTags?: DiscordForumTagLike[] }, after as DiscordForumLike & { guildId: string })
+      }
+    })
     events.on(Events.MessageReactionAdd, (reaction: MessageReaction | PartialMessageReaction, user: User | PartialUser) => {
       if (current()) void this.onDiscordReactionAdd(reaction, user)
     })
@@ -808,6 +851,7 @@ export class BridgeRuntime {
 
     this.registerBridgeDataWithGateway()
     this.notify('discord:ready')
+    void this.reconcileForumPairs()
   }
 
   /**
@@ -1440,7 +1484,8 @@ export class BridgeRuntime {
       if (cached) return cached
 
       const channel = await this.fetchPairedChannel(this.requireDiscord(), channelId)
-      if (!channel || !channel.isTextBased()) {
+      // A forum's webhook opens posts (thread_name) and posts in them (thread_id).
+      if (!channel || (!channel.isTextBased() && !isDiscordForum(channel))) {
         return null
       }
 
@@ -1546,11 +1591,29 @@ export class BridgeRuntime {
    * Posts a Harmony message: webhook first (author name and avatar), else as
    * the bot with a bold author prefix. A vanished webhook (10015) is created
    * again once; any other webhook failure falls back to the bot. Attachments
-   * Discord refuses fall back to links.
+   * Discord refuses fall back to links. With `post` the message opens that
+   * Discord forum post in `channel` (a forum); the rest of it goes in the post.
    */
-  private async sendHarmonyToDiscord(channel: TextChannel, out: Outbound, thread: AnyThreadChannel | null = null): Promise<Delivery | null> {
+  private async sendHarmonyToDiscord(
+    channel: TextChannel,
+    out: Outbound,
+    thread: AnyThreadChannel | null = null,
+    post: NewPost | null = null,
+  ): Promise<Delivery | null> {
     const target = thread ?? channel
-    const threadOption = thread ? { threadId: thread.id } : {}
+    // The post this send opened; later chunks, and a retry's cleanup, go to it.
+    let opened: string | null = null
+    const threadOption = () => thread ? { threadId: thread.id }
+      : opened ? { threadId: opened }
+      : post ? { threadName: threadName(post.name), ...(post.appliedTags.length > 0 ? { appliedTags: post.appliedTags } : {}) }
+      : {}
+    const discardOpened = async () => {
+      if (!opened) return
+      const id = opened
+      opened = null
+      const made = await channel.threads.fetch(id).catch(() => null)
+      await made?.delete().catch(() => {})
+    }
     const allowedMentions = this.allowedMentions(out.mentionUserIds, out.mentionEveryone)
     const embeds = out.embeds?.length ? out.embeds.slice(0, 10) : undefined
     let variant = out.primary
@@ -1561,7 +1624,7 @@ export class BridgeRuntime {
       return true
     }
     const delivered = (ids: string[], viaWebhook: boolean): Delivery =>
-      ({ discordMessageIds: ids, viaWebhook, uploadedKeys: variant.files.map(f => f.key) })
+      ({ discordMessageIds: ids, viaWebhook, uploadedKeys: variant.files.map(f => f.key), ...(opened ? { postId: opened } : {}) })
 
     let webhook = await this.getOrCreateWebhook(channel.id)
     let recreated = false
@@ -1571,19 +1634,25 @@ export class BridgeRuntime {
         const ids = await this.postChunks(variant, {
           prefix: '',
           embeds,
-          send: payload => hook.send({
-            ...payload,
-            ...threadOption,
-            username: sanitizeWebhookUsername(out.username),
-            avatarURL: out.avatarURL,
-            allowedMentions,
-          }),
+          send: async payload => {
+            const sent = await hook.send({
+              ...payload,
+              ...threadOption(),
+              username: sanitizeWebhookUsername(out.username),
+              avatarURL: out.avatarURL,
+              allowedMentions,
+            })
+            // A forum post's id is its starting message's.
+            if (post && !thread && !opened) opened = (sent as { channelId?: string }).channelId ?? sent.id
+            return sent
+          },
         })
         if (ids.length === 0) return null
         return delivered(ids, true)
       } catch (err) {
         const { failure, sentIds } = unwrapSend(err)
-        for (const id of sentIds) await hook.deleteMessage(id, thread?.id).catch(() => {})
+        if (opened) await discardOpened()
+        else for (const id of sentIds) await hook.deleteMessage(id, thread?.id).catch(() => {})
         if (discordCode(failure) === DISCORD_UNKNOWN_WEBHOOK) {
           this.webhookCache.delete(channel.id)
           if (!recreated) {
@@ -1611,16 +1680,29 @@ export class BridgeRuntime {
     }
 
     for (;;) {
+      let made: AnyThreadChannel | null = null
       try {
         const ids = await this.postChunks(variant, {
           prefix: botPostPrefix(out.mentionEveryone ? defuseEveryonePings(out.username) : out.username),
           embeds,
-          send: payload => target.send({ ...payload, allowedMentions }),
+          send: async payload => {
+            if (post && !thread && !made) {
+              made = await (channel as unknown as ForumChannel).threads.create({
+                name: threadName(post.name),
+                message: { ...payload, allowedMentions },
+                ...(post.appliedTags.length > 0 ? { appliedTags: post.appliedTags } : {}),
+              })
+              opened = made.id
+              return { id: made.id }
+            }
+            return (made ?? target).send({ ...payload, allowedMentions })
+          },
         })
         return delivered(ids, false)
       } catch (err) {
         const { failure, sentIds } = unwrapSend(err)
-        for (const id of sentIds) await target.messages.delete(id).catch(() => {})
+        if (opened) await discardOpened()
+        else for (const id of sentIds) await target.messages.delete(id).catch(() => {})
         if (switchToLinks(failure)) continue
         throw failure
       }
@@ -2200,8 +2282,8 @@ export class BridgeRuntime {
   private async onDiscordThreadCreate(thread: AnyThreadChannel) {
     if (!thread.parentId) return
     if (isPrivateThread(thread)) return
-    // The bridge's own threads mirror Harmony threads; ThreadSync pairs them as it creates them.
-    if (thread.ownerId && thread.ownerId === this.discord?.user?.id) return
+    // The bridge's own threads and forum posts mirror Harmony threads; they are paired as they are created.
+    if (thread.ownerId && (thread.ownerId === this.discord?.user?.id || this.isOwnWebhook(thread.ownerId))) return
     // An opted-out member's thread reaches Harmony with the first message of someone else in it.
     if (thread.ownerId && this.optOuts.has(thread.ownerId)) return
     const harmonyChannelId = this.dir.getHarmonyChannel(thread.parentId)
@@ -2328,6 +2410,11 @@ export class BridgeRuntime {
       }
 
       const thread = msg.channel?.isThread?.() ? msg.channel : null
+      // A Harmony forum takes messages in its posts only.
+      if (!thread && (this.harmonyPostOnly.has(harmonyChannelId) || await this.forums.harmonyForum(harmonyChannelId))) {
+        this.log.debug(`Discord message ${msg.id}: Harmony channel ${harmonyChannelId} is a forum; only messages in threads are bridged`)
+        return
+      }
       const harmonyThreadId = thread ? await this.threads.harmonyThreadFor(thread, harmonyChannelId) : null
       if (thread && !harmonyThreadId) {
         this.log.warn(`Discord thread ${thread.id}: no Harmony thread; message ${msg.id} not bridged`)
@@ -2361,6 +2448,14 @@ export class BridgeRuntime {
       if (this.noteOptedOut(error, msg.author.id)) return
       if (isDiscordMessageTaken(error)) {
         this.log.debug(`Discord message ${msg.id} is already on Harmony, stored by another bot; not relayed`)
+        return
+      }
+      if (isForumPostRequired(error)) {
+        const harmonyChannelId = this.dir.getHarmonyChannel(this.discordPairId(msg.channelId, msg.channel))
+        if (harmonyChannelId && !this.harmonyPostOnly.has(harmonyChannelId)) {
+          this.harmonyPostOnly.add(harmonyChannelId)
+          this.log.warn(`Harmony channel ${harmonyChannelId} is a forum: Discord messages outside threads of channel ${msg.channelId} stay on Discord`)
+        }
         return
       }
       if (!this.noteDrop('Discord → Harmony', error)) {
@@ -2643,6 +2738,8 @@ export class BridgeRuntime {
     h.on('refreshAttachments', (data: any) => { void this.onRefreshAttachments(data) })
     h.on('reactionAdd', (data: any) => { void this.onHarmonyReactionAdd(data) })
     h.on('reactionRemove', (data: any) => { void this.onHarmonyReactionRemove(data) })
+    h.on('threadUpdate', (thread: HarmonyThread) => { void this.onHarmonyThreadUpdate(thread) })
+    h.on('forumUpdate', (forum: HarmonyForum) => { void this.onHarmonyForumUpdate(forum) })
   }
 
   private async onHarmonyReady(data: any) {
@@ -2662,6 +2759,7 @@ export class BridgeRuntime {
 
     this.registerBridgeDataWithGateway({ immediate: true })
     this.notify('harmony:ready')
+    void this.reconcileForumPairs()
     // A gateway upgrade between connections changes the capabilities.
     await this.refreshCommands()
   }
@@ -2676,12 +2774,214 @@ export class BridgeRuntime {
     harmonyMessageId: string,
     harmonyChannelId: string,
   ): Promise<DiscordMessage | null> {
-    const inChannel = await channel.messages.fetch(discordMessageId).catch(() => null)
+    // A forum holds no messages of its own, only posts.
+    const messages = (channel as { messages?: TextChannel['messages'] }).messages
+    const inChannel = messages ? await messages.fetch(discordMessageId).catch(() => null) : null
     if (inChannel) return inChannel
     const harmonyMessage = await this.harmony.getMessage(harmonyMessageId).catch(() => null)
     if (!harmonyMessage?.thread_id) return null
     const thread = await this.threads.discordThreadFor(harmonyMessage.thread_id, harmonyChannelId, channel, false)
     return thread ? thread.messages.fetch(discordMessageId).catch(() => null) : null
+  }
+
+  // ===========================================================================
+  // Forums: tags, and a post's title, lock, close and pin (forumSync.ts)
+  // ===========================================================================
+
+  /** Whether a Discord user id is one of the bridge's channel webhooks. */
+  private isOwnWebhook(id: string): boolean {
+    for (const webhook of this.webhookCache.values()) if (webhook.id === id) return true
+    return false
+  }
+
+  /** The directions tag lists of a pair may change in. */
+  private tagSides(discordChannelId: string, harmonyChannelId: string): TagSides {
+    return {
+      toDiscord: this.dir.shouldBridgeFromHarmony(harmonyChannelId),
+      toHarmony: this.dir.shouldBridgeFromDiscord(discordChannelId),
+    }
+  }
+
+  /** Harmony tags for the Harmony post of a Discord forum post. */
+  private async forumPostTags(thread: { appliedTags?: string[] }, harmonyChannelId: string): Promise<string[]> {
+    const parent = (thread as Partial<AnyThreadChannel>).parent
+    if (!isDiscordForum(parent)) return []
+    await this.ensureForumPair(parent as unknown as DiscordForumLike, harmonyChannelId)
+    return this.forums.harmonyTagsForPost({ appliedTags: thread.appliedTags ?? [] }, parent as unknown as DiscordForumLike, harmonyChannelId)
+  }
+
+  /**
+   * A forum pair's tag lists are reconciled once per runtime, when the pair is first used. A
+   * reconcile that could not read Harmony's forum runs again on the pair's next use.
+   */
+  private async ensureForumPair(forum: DiscordForumLike, harmonyChannelId: string) {
+    const key = `${forum.id}:${harmonyChannelId}`
+    if (this.forumPairsSeen.has(key)) return
+    this.forumPairsSeen.add(key)
+    try {
+      await this.forums.reconcileTags(forum, harmonyChannelId, this.tagSides(forum.id, harmonyChannelId))
+    } catch (error) {
+      this.forumPairsSeen.delete(key)
+      this.log.warn(`Forum tags of Discord ${forum.id} and Harmony ${harmonyChannelId} not reconciled: ${errorText(error)}`)
+    }
+  }
+
+  /** Once both sides are up, every forum pair's tag lists are reconciled. */
+  private async reconcileForumPairs() {
+    const client = this.discord
+    if (!client || !this.discordReady || !this.harmonyReady) return
+    for (const pair of this.dir.getAllMappings()) {
+      const channel = await this.fetchPairedChannel(client, pair.discord).catch(() => null)
+      if (isDiscordForum(channel)) await this.ensureForumPair(channel as unknown as DiscordForumLike, pair.harmony)
+    }
+  }
+
+  /**
+   * Opens the Discord post of a Harmony thread with `msg`, the first of its messages to arrive. A
+   * message that finds the post open (it waited behind the one that opened it) goes in it.
+   */
+  private async openDiscordPost(msg: any, forum: TextChannel) {
+    const open = await this.threads.discordThreadFor(msg.thread_id, msg.channel_id, forum, false)
+    if (open) return this.relayHarmonyMessage(msg, forum, open)
+    const thread = await this.harmony.getThread(msg.thread_id)
+    if (!thread) {
+      this.log.warn(`Harmony thread ${msg.thread_id} not found; message ${msg.id} not bridged`)
+      return
+    }
+    this.forums.noteHarmonyThread(thread)
+    const appliedTags = await this.forums.discordTagsForPost(thread, forum as unknown as DiscordForumLike)
+    await this.relayHarmonyMessage(msg, forum, null, { harmonyThreadId: thread.id, name: thread.name, appliedTags, thread })
+  }
+
+  /**
+   * Pairs a post `openDiscordPost` opened; it then takes the Harmony thread's title, lock, close,
+   * pin and tags as they are now (a THREAD_UPDATE during the opening found no post to change).
+   */
+  private async pairOpenedPost(post: NewPost, discordPostId: string, forum: TextChannel) {
+    let standing: string | null = null
+    for (let attempt = 0; attempt < 2 && !standing; attempt++) {
+      standing = await this.harmony.pairThread(post.harmonyThreadId, discordPostId).catch(() => null)
+    }
+    if (standing && standing !== discordPostId) {
+      // Another bridge process paired the thread first; its post stands.
+      const made = await forum.threads.fetch(discordPostId).catch(() => null)
+      await made?.delete().catch(() => {})
+      this.threads.remember(standing, post.harmonyThreadId)
+      return
+    }
+    // Unstored, the pair holds in memory: later messages go in this post until the bridge restarts.
+    this.threads.remember(discordPostId, post.harmonyThreadId)
+    if (standing) this.log.info(`Harmony thread ${post.harmonyThreadId} → Discord post ${discordPostId}`)
+    else this.log.warn(`Harmony thread ${post.harmonyThreadId} → Discord post ${discordPostId}: Harmony did not store the pair; after a restart its next message opens another post`)
+    const now = await this.harmony.getThread(post.harmonyThreadId).catch(() => null) ?? post.thread
+    const made = await forum.threads.fetch(discordPostId).catch(() => null)
+    if (made) await this.forums.onHarmonyThreadUpdate(now, made as unknown as DiscordPostLike, forum as unknown as DiscordForumLike)
+  }
+
+  /** A Discord post's title, lock, close, pin or tags changed: its Harmony post follows. */
+  private async onDiscordThreadUpdate(before: AnyThreadChannel, after: AnyThreadChannel) {
+    if (!this.harmony.hasCapability(CAPABILITY.forums)) return
+    if (!after.parentId || isPrivateThread(after)) return
+    const harmonyChannelId = this.dir.getHarmonyChannel(after.parentId)
+    if (!harmonyChannelId || !this.dir.shouldBridgeFromDiscord(after.parentId)) return
+    if (this.shared && !this.dir.isConfiguredDiscordGuild(after.guildId)) return
+    const forum = isDiscordForum(after.parent) ? after.parent as unknown as DiscordForumLike : null
+    // Threads of a text channel pair follow only into a Harmony forum, where they are posts.
+    if (!forum && !(await this.forums.harmonyForum(harmonyChannelId))) return
+    try {
+      const harmonyThreadId = this.threads.knownHarmonyThread(after.id)
+        ?? (await this.harmony.lookupThreadByDiscordId(harmonyChannelId, after.id))?.id
+      if (!harmonyThreadId) return
+      this.threads.remember(after.id, harmonyThreadId)
+      await this.forums.onDiscordPostUpdate(
+        before as unknown as DiscordPostLike,
+        after as unknown as DiscordPostLike,
+        harmonyThreadId,
+        harmonyChannelId,
+        forum,
+        // An opted-out member's title stays off Harmony.
+        { keepName: !!after.ownerId && this.optOuts.has(after.ownerId) },
+      )
+    } catch (error) {
+      if (!this.noteDrop('Discord post → Harmony', error)) {
+        this.log.error(`Failed to bridge Discord post ${after.id} update: ${errorText(error)}`)
+      }
+    }
+  }
+
+  /** A Discord forum's tag list changed: Harmony's follows. */
+  private async onDiscordForumUpdate(before: { availableTags?: DiscordForumTagLike[] }, after: DiscordForumLike & { guildId: string }) {
+    const harmonyChannelId = this.dir.getHarmonyChannel(after.id)
+    if (!harmonyChannelId || !this.dir.shouldBridgeFromDiscord(after.id)) return
+    if (this.shared && !this.dir.isConfiguredDiscordGuild(after.guildId)) return
+    const old = before.availableTags ?? []
+    const same = old.length === after.availableTags.length && old.every((t, i) => {
+      const n = after.availableTags[i]
+      return t.id === n.id && t.name === n.name && t.moderated === n.moderated && t.emoji?.id === n.emoji?.id && t.emoji?.name === n.emoji?.name
+    })
+    if (same) return
+    await this.forums.onDiscordTagsChanged(old, after, harmonyChannelId).catch(error => {
+      this.log.warn(`Discord forum ${after.id} tags not bridged: ${errorText(error)}`)
+    })
+    // After the change: a reconcile first would bring a removed tag back from Harmony.
+    await this.ensureForumPair(after, harmonyChannelId)
+  }
+
+  /** Harmony's thread changed (THREAD_UPDATE): its Discord post or thread follows. */
+  private async onHarmonyThreadUpdate(thread: HarmonyThread) {
+    if (!thread?.id || !thread.channel_id) return
+    const discordChannelId = this.dir.getDiscordChannel(thread.channel_id)
+    if (!discordChannelId || !this.dir.shouldBridgeFromHarmony(thread.channel_id)) {
+      this.forums.noteHarmonyThread(thread)
+      return
+    }
+    const client = this.discord
+    if (!client || !this.discordReady) return
+    try {
+      const channel = await this.fetchPairedChannel(client, discordChannelId)
+      if (!channel) return
+      const forum = isDiscordForum(channel) ? channel as unknown as DiscordForumLike : null
+      if (!forum && !(await this.forums.harmonyForum(thread.channel_id))) return
+      const discordThreadId = thread.discord_thread_id ?? this.threads.knownDiscordThread(thread.id)
+      if (!discordThreadId) {
+        this.forums.noteHarmonyThread(thread)
+        return
+      }
+      this.threads.remember(discordThreadId, thread.id)
+      const post = await channel.threads.fetch(discordThreadId).catch(() => null)
+      if (!post || isPrivateThread(post)) {
+        this.forums.noteHarmonyThread(thread)
+        return
+      }
+      await this.forums.onHarmonyThreadUpdate(thread, post as unknown as DiscordPostLike, forum)
+    } catch (error) {
+      if (!this.noteDrop('Harmony thread → Discord', error)) {
+        this.log.error(`Failed to bridge Harmony thread ${thread.id} update: ${errorText(error)}`)
+      }
+    }
+  }
+
+  /** Harmony's forum changed (FORUM_UPDATE): the paired Discord forum's tag list follows. */
+  private async onHarmonyForumUpdate(forum: HarmonyForum) {
+    if (!forum?.channel_id || !Array.isArray(forum.tags)) return
+    const discordChannelId = this.dir.getDiscordChannel(forum.channel_id)
+    const client = this.discord
+    if (!discordChannelId || !client || !this.discordReady) {
+      this.forums.noteHarmonyForum(forum)
+      return
+    }
+    try {
+      const channel = await this.fetchPairedChannel(client, discordChannelId)
+      if (!isDiscordForum(channel)) {
+        this.forums.noteHarmonyForum(forum)
+        return
+      }
+      const discord = channel as unknown as DiscordForumLike
+      this.forumPairsSeen.add(`${discord.id}:${forum.channel_id}`)
+      await this.forums.onHarmonyForumUpdate(forum, discord, this.tagSides(discord.id, forum.channel_id))
+    } catch (error) {
+      this.log.warn(`Harmony forum ${forum.channel_id} tags not bridged: ${errorText(error)}`)
+    }
   }
 
   /** The message a standalone Discord thread starts from, posted through the channel's webhook. */
@@ -2712,6 +3012,8 @@ export class BridgeRuntime {
     try {
       const channel = await this.fetchPairedChannel(client, discordChannelId)
       if (!channel) return
+      // A Discord forum post opens with its first message (openDiscordPost).
+      if (isDiscordForum(channel)) return
       const author = msg.author ? { username: harmonyAuthorName(msg.author), avatarURL: this.webhookAvatarUrl(msg.author.avatar) } : null
       await this.threads.discordThreadFor(String(msg.metadata.thread_id), msg.channel_id, channel, true, author)
     } catch (error) {
@@ -2769,80 +3071,103 @@ export class BridgeRuntime {
         return
       }
 
+      if (isDiscordForum(discordChannel)) {
+        // A Discord forum holds posts only; Harmony's forum notices open posts with their first message.
+        if (!msg.thread_id) {
+          this.log.debug(`Harmony message ${msg.id}: Discord forum ${discordChannelId} takes messages in posts only; not bridged`)
+          return
+        }
+        await this.ensureForumPair(discordChannel as unknown as DiscordForumLike, msg.channel_id)
+        const post = await this.threads.discordThreadFor(msg.thread_id, msg.channel_id, discordChannel, false)
+        if (post) await this.relayHarmonyMessage(msg, discordChannel, post)
+        // The posts of a forum open one at a time: a second message waits for the first's post.
+        else await this.forums.serialize(forumPostKey(discordChannel.id), () => this.openDiscordPost(msg, discordChannel))
+        return
+      }
+
       const thread = msg.thread_id ? await this.threads.discordThreadFor(msg.thread_id, msg.channel_id, discordChannel) : null
       if (msg.thread_id && !thread) {
         this.log.warn(`Harmony thread ${msg.thread_id}: no Discord thread; message ${msg.id} not bridged`)
         return
       }
-
-      const appEmoji = await this.resolveAppEmojis(msg)
-      const links = this.translator.renderHarmonyForDiscord(msg, this.harmonyToDiscordContext(appEmoji))
-      if (!links.content.trim()) {
-        this.log.warn(`Harmony message ${msg.id} is empty after translation; not sent`)
-        return
-      }
-
-      const files = collectHarmonyFiles(msg)
-      const uploads = files.length > 0 ? await this.media.prepare(files, this.uploadBudget(discordChannel)) : []
-      const primary = uploads.length > 0
-        ? this.translator.renderHarmonyForDiscord(msg, this.harmonyToDiscordContext(appEmoji, new Set(uploads.map(u => u.key))))
-        : links
-
-      const reply = await this.replyFormatting(msg, discordChannel, primary.content, thread)
-      const inviteEmbeds = await buildHarmonyInviteDiscordEmbeds(msg, this.harmony, this.harmonyBaseUrl.hostname)
-      const variant = (r: DiscordRendering, attached: PreparedUpload[]): OutboundVariant =>
-        ({ content: reply.apply(r.content), files: attached, suppressEmbeds: r.suppressEmbeds })
-
-      const outbound = await this.sendHarmonyToDiscord(discordChannel, {
-        username: harmonyAuthorName(msg.author),
-        avatarURL: this.webhookAvatarUrl(msg.author?.avatar),
-        mentionUserIds: reply.userId && !primary.mentionUserIds.includes(reply.userId)
-          ? [reply.userId, ...primary.mentionUserIds]
-          : primary.mentionUserIds,
-        mentionEveryone: primary.mentionEveryone,
-        embeds: inviteEmbeds,
-        primary: variant(primary, uploads),
-        linksOnly: uploads.length > 0 ? variant(links, []) : null,
-      }, thread)
-
-      if (!outbound) {
-        this.log.error(`Could not send Harmony message ${msg.id} to Discord`)
-        return
-      }
-
-      const [firstId] = outbound.discordMessageIds
-      if (msg.id) {
-        this.harmonyToDiscordMessages.set(msg.id, firstId)
-        for (const id of outbound.discordMessageIds) {
-          this.discordToHarmonyMessages.set(id, msg.id)
-          this.harmonyOriginCopies.set(id, true)
-        }
-        this.harmonyDiscordViaWebhook.set(msg.id, outbound.viaWebhook)
-        if (outbound.discordMessageIds.length > 1) this.harmonyDiscordChunks.set(msg.id, outbound.discordMessageIds)
-        if (outbound.uploadedKeys.length > 0) this.harmonyDiscordUploads.set(msg.id, outbound.uploadedKeys)
-
-        // Persisted so replies, edits and deletes survive restarts.
-        try {
-          await this.harmony.mergeMessageMetadata(msg.id, {
-            discord_message_id: firstId,
-            ...(outbound.discordMessageIds.length > 1 ? { discord_message_ids: outbound.discordMessageIds } : {}),
-            ...(outbound.uploadedKeys.length > 0 ? { discord_uploaded_files: outbound.uploadedKeys } : {}),
-            discord_via_webhook: outbound.viaWebhook,
-            bridge_source: 'harmony',
-          })
-        } catch (err) {
-          this.log.warn(`Failed to persist Discord ids on Harmony message ${msg.id}: ${errorText(err)}`)
-        }
-      }
-
-      this.log.info(
-        `Harmony → Discord (${outbound.viaWebhook ? 'webhook' : 'bot'}${outbound.uploadedKeys.length ? `, ${outbound.uploadedKeys.length} file(s)` : ''}): ${msg.id} → ${outbound.discordMessageIds.join(',')} (channel ${discordChannelId})`,
-      )
+      await this.relayHarmonyMessage(msg, discordChannel, thread)
     } catch (error) {
       if (!this.noteDrop('Harmony → Discord', error)) {
         this.log.error(`Failed to bridge Harmony → Discord (${msg.id}): ${errorText(error)}`)
       }
     }
+  }
+
+  /**
+   * Sends a Harmony message to `discordChannel`, in `thread`; with `post`, the message opens that
+   * Discord forum post. Throws what the send throws.
+   */
+  private async relayHarmonyMessage(msg: any, discordChannel: TextChannel, thread: AnyThreadChannel | null, post: NewPost | null = null) {
+    const appEmoji = await this.resolveAppEmojis(msg)
+    const links = this.translator.renderHarmonyForDiscord(msg, this.harmonyToDiscordContext(appEmoji))
+    if (!links.content.trim()) {
+      this.log.warn(`Harmony message ${msg.id} is empty after translation; not sent`)
+      return
+    }
+
+    const files = collectHarmonyFiles(msg)
+    const uploads = files.length > 0 ? await this.media.prepare(files, this.uploadBudget(discordChannel)) : []
+    const primary = uploads.length > 0
+      ? this.translator.renderHarmonyForDiscord(msg, this.harmonyToDiscordContext(appEmoji, new Set(uploads.map(u => u.key))))
+      : links
+
+    const reply = await this.replyFormatting(msg, discordChannel, primary.content, thread)
+    const inviteEmbeds = await buildHarmonyInviteDiscordEmbeds(msg, this.harmony, this.harmonyBaseUrl.hostname)
+    const variant = (r: DiscordRendering, attached: PreparedUpload[]): OutboundVariant =>
+      ({ content: reply.apply(r.content), files: attached, suppressEmbeds: r.suppressEmbeds })
+
+    const outbound = await this.sendHarmonyToDiscord(discordChannel, {
+      username: harmonyAuthorName(msg.author),
+      avatarURL: this.webhookAvatarUrl(msg.author?.avatar),
+      mentionUserIds: reply.userId && !primary.mentionUserIds.includes(reply.userId)
+        ? [reply.userId, ...primary.mentionUserIds]
+        : primary.mentionUserIds,
+      mentionEveryone: primary.mentionEveryone,
+      embeds: inviteEmbeds,
+      primary: variant(primary, uploads),
+      linksOnly: uploads.length > 0 ? variant(links, []) : null,
+    }, thread, post)
+
+    if (!outbound) {
+      this.log.error(`Could not send Harmony message ${msg.id} to Discord`)
+      return
+    }
+
+    const [firstId] = outbound.discordMessageIds
+    if (msg.id) {
+      this.harmonyToDiscordMessages.set(msg.id, firstId)
+      for (const id of outbound.discordMessageIds) {
+        this.discordToHarmonyMessages.set(id, msg.id)
+        this.harmonyOriginCopies.set(id, true)
+      }
+      this.harmonyDiscordViaWebhook.set(msg.id, outbound.viaWebhook)
+      if (outbound.discordMessageIds.length > 1) this.harmonyDiscordChunks.set(msg.id, outbound.discordMessageIds)
+      if (outbound.uploadedKeys.length > 0) this.harmonyDiscordUploads.set(msg.id, outbound.uploadedKeys)
+
+      // Persisted so replies, edits and deletes survive restarts.
+      try {
+        await this.harmony.mergeMessageMetadata(msg.id, {
+          discord_message_id: firstId,
+          ...(outbound.discordMessageIds.length > 1 ? { discord_message_ids: outbound.discordMessageIds } : {}),
+          ...(outbound.uploadedKeys.length > 0 ? { discord_uploaded_files: outbound.uploadedKeys } : {}),
+          discord_via_webhook: outbound.viaWebhook,
+          bridge_source: 'harmony',
+        })
+      } catch (err) {
+        this.log.warn(`Failed to persist Discord ids on Harmony message ${msg.id}: ${errorText(err)}`)
+      }
+    }
+
+    this.log.info(
+      `Harmony → Discord (${outbound.viaWebhook ? 'webhook' : 'bot'}${outbound.uploadedKeys.length ? `, ${outbound.uploadedKeys.length} file(s)` : ''}): ${msg.id} → ${outbound.discordMessageIds.join(',')} (channel ${discordChannel.id})`,
+    )
+
+    if (post && outbound.postId) await this.pairOpenedPost(post, outbound.postId, discordChannel)
   }
 
   /** v1 always bridged Harmony edits/deletes/reactions to Discord; v2 follows the settings. */

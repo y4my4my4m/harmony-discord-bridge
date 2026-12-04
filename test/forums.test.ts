@@ -546,13 +546,25 @@ describe('post state', () => {
     expect(post.edit.mock.calls.map((c: any[]) => c[0])).toEqual([{ name: 'Renamed', archived: false }, { archived: true }])
   })
 
+  it("THREAD_UPDATE closed by Harmony's inactivity timer leaves the Discord post open", async () => {
+    const { runtime, post } = await paired()
+
+    runtime.harmony.emit('threadUpdate', thread({ id: 'ht-5', name: 'Paired', archived: true, auto_archived: true, applied_tags: ['ht-bug'], discord_thread_id: 'dp-5' }))
+    await flush()
+    expect(post.edit).not.toHaveBeenCalled()
+
+    runtime.harmony.emit('threadUpdate', thread({ id: 'ht-5', name: 'Paired', archived: true, auto_archived: true, locked: true, applied_tags: ['ht-bug'], discord_thread_id: 'dp-5' }))
+    await flush()
+    expect(post.edit.mock.calls.map((c: any[]) => c[0])).toEqual([{ locked: true }])
+  })
+
   it('a Discord lock, close, pin or retag reaches Harmony; the bridge\'s own change does not come back', async () => {
     const { runtime, rt, post, h } = await paired()
+    post.autoArchiveDuration = 4320
 
     const before = postSnapshot(post)
     await post.edit({ locked: true, archived: true, flags: 2, appliedTags: ['dt-question'] })
     post.archiveTimestamp = Date.now()
-    post.autoArchiveDuration = 4320
     post.createdTimestamp = Date.now() - 60_000
     await rt.onDiscordThreadUpdate(before, post)
 
@@ -576,6 +588,22 @@ describe('post state', () => {
     }))
     await flush()
     await rt.onDiscordThreadUpdate(echoBefore, post)
+    expect(h.updateThread).toHaveBeenCalledTimes(1)
+  })
+
+  it("a Discord post's new auto-archive duration reaches Harmony once", async () => {
+    const { rt, post, h } = await paired()
+    post.autoArchiveDuration = 1440
+
+    const before = postSnapshot(post)
+    post.autoArchiveDuration = 10080
+    await rt.onDiscordThreadUpdate(before, post)
+    expect(h.updateThread.mock.calls).toEqual([['ht-5', { auto_archive_duration: 10080 }]])
+
+    // A duration Harmony does not take is left out.
+    const odd = postSnapshot(post)
+    post.autoArchiveDuration = 30
+    await rt.onDiscordThreadUpdate(odd, post)
     expect(h.updateThread).toHaveBeenCalledTimes(1)
   })
 

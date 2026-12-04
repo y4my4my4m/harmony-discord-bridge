@@ -218,6 +218,15 @@ describe('Discord → Harmony threads', () => {
     await runtime.stop()
   })
 
+  it("gives the Harmony thread its Discord thread's auto-archive duration", async () => {
+    const { rt, runtime, client, channel, h } = await setup()
+    const week = fakeThread(client, channel, '1500000000000000500', { name: 'Week long' })
+    week.autoArchiveDuration = 10080
+    await rt.onDiscordThreadCreate(week)
+    expect(h.createThread).toHaveBeenLastCalledWith('h1', 'Week long', expect.objectContaining({ autoArchiveDuration: 10080 }))
+    await runtime.stop()
+  })
+
   it('routes edits and reactions in a Discord thread through the parent pair', async () => {
     const { rt, runtime, client, channel } = await setup()
     const dThread = fakeThread(client, channel, 'dt-1')

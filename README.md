@@ -51,26 +51,28 @@ you through the one you pick.
    replace `YOUR_APPLICATION_ID` (from **General Information**) in:
 
    ```
-   https://discord.com/api/oauth2/authorize?client_id=YOUR_APPLICATION_ID&permissions=2252109588327488&scope=bot%20applications.commands
+   https://discord.com/api/oauth2/authorize?client_id=YOUR_APPLICATION_ID&permissions=2252126768196672&scope=bot%20applications.commands
    ```
 
    This grants View Channels, Send Messages, Embed Links, Attach Files, Read
-   Message History, Add Reactions, Manage Messages, Manage Webhooks, Create
-   Public Threads, Send Messages in Threads and Pin Messages. Manage Messages
-   lets a message deleted on Harmony (by a moderator or by Harmony's AutoMod)
-   disappear from Discord too; the two thread permissions carry threads across
-   (bridge 2.4); Pin Messages pins the history import notice (bridge 2.6).
-   For `/bridge clone-server`, use `permissions=2252109588327504` (adds Manage
-   Channels).
+   Message History, Add Reactions, Manage Messages, Manage Webhooks, Manage
+   Threads, Create Public Threads, Send Messages in Threads and Pin Messages.
+   Manage Messages lets a message deleted on Harmony (by a moderator or by
+   Harmony's AutoMod) disappear from Discord too; the two thread permissions
+   carry threads across (bridge 2.4); Pin Messages pins the history import
+   notice (bridge 2.6); Manage Threads locks, closes, pins and tags forum posts
+   (bridge 2.9). For `/bridge clone-server`, use `permissions=2252126768196688`
+   (adds Manage Channels).
 
    | Bot | Permission integer |
    |---|---|
-   | Your own bot (run yourself, or hosted by your instance) | `2252109588327488` (`2252109588327504` with Manage Channels for `/bridge clone-server`) |
-   | The instance's bot (**Add to Discord**) | `309774904384` (adds Use External Emojis) |
+   | Your own bot (run yourself, or hosted by your instance) | `2252126768196672` (`2252126768196688` with Manage Channels for `/bridge clone-server`) |
+   | The instance's bot (**Add to Discord**) | `326954773568` (adds Use External Emojis) |
 
-   A bot added before bridge 2.4 lacks the thread permissions, and one added
-   before 2.6 lacks Pin Messages, until it is added again with the link above
-   (or **Add to Discord**).
+   A bot added before bridge 2.4 lacks the thread permissions, one added
+   before 2.6 lacks Pin Messages, and one added before 2.9 lacks Manage
+   Threads, until it is added again with the link above (or **Add to
+   Discord**).
 
 ### 2. Get a setup code from Harmony
 
@@ -251,7 +253,9 @@ threads without tags; a Harmony forum paired with a Discord text channel
 carries posts as threads, and messages outside a thread stay where they were
 written. On Discord the bot needs Manage Threads to lock, close, pin and tag
 posts, and Manage Channels to change the forum's tag list; without them those
-changes stay on their side and the bridge logs it once.
+changes stay on their side and the bridge logs it once. History import brings
+a paired forum's existing posts too, under the same instance setting (see
+below).
 
 **Moderation.** Deleting a Discord message removes its copy on Harmony,
 including bulk deletes ("purge"). Deleting a Discord person's message on
@@ -274,6 +278,9 @@ and is counted in the log the same way.
 - `/bridge link` / `/bridge unlink`: pair or unpair the current channel.
 - `/bridge clone-server`: create a Harmony channel for every Discord channel
   (and optionally the roles) and pair them. Never overwrites; safe to re-run.
+  On Harmony 1.9.10 or later a Discord forum becomes a Harmony forum with its
+  guidelines, settings (required tag, sort, layout, unicode default reaction)
+  and tags; a Harmony channel is reused only for a channel of the same kind.
   A channel @everyone cannot view on Discord is hidden from @everyone on Harmony
   before it is paired; when that fails, it stays unpaired and the reply says so.
   The bridge bot relays a hidden channel only when the bot's **Channel access**
@@ -374,7 +381,10 @@ and `/bridge-privacy` opts out or erases. The notice is sent silently (no push
 notification), and the bot deletes Discord's "pinned a message" line its pin
 adds. Each job posts it once; a job that finds the bot's notice among the pins
 posts none, so with Pin Messages a channel keeps one notice. The import runs
-all the same when the bot cannot post or pin (the log says so).
+all the same when the bot cannot post or pin (the log says so). A forum has no
+messages to pin: the bot opens one post titled "Bridged to Harmony" there
+instead, silently, and opens none while its post is among the forum's active or
+latest archived posts.
 
 There is no undo button. What is imported stays on Harmony until it is deleted
 there, or until its author erases their own messages with `/bridge-privacy erase`.
@@ -386,7 +396,12 @@ their original time, author, edit time, embeds, stickers, custom emoji and
 attachments; pinned state (up to Harmony's 50 pins per channel; further pins
 are skipped and counted); and public threads with their messages. Replies are
 linked to their original afterwards. Voice and stage channels import their
-text chat (they have no threads).
+text chat (they have no threads). A forum (bridge 2.9.0, Harmony 1.9.10)
+imports its posts, active and archived: each post's title, first message and
+replies, its tags (by name onto the Harmony forum's), and its lock, close and
+pin; paired with a Harmony text channel, its posts import as threads. With
+Harmony 1.9.10 a thread or post keeps its Discord auto-archive duration, and
+one open on Discord stays open on Harmony until it has been idle that long.
 
 Imported messages notify no one. A `@name`, `@everyone`, `@here` or role ping
 in an imported message is plain text on Harmony.
@@ -604,11 +619,12 @@ Admin → Discord bridge**:
 
 The bot asks for View Channels, Send Messages, Read Message History, Embed
 Links, Attach Files, Add Reactions, Use External Emojis, Manage Messages,
-Manage Webhooks, Create Public Threads and Send Messages in Threads
-(permission integer `309774904384`, Harmony 1.7.5). Communities that linked
-earlier lack the newer permissions until they click **Add to Discord** again:
-before version 2.2 deletions on Harmony stay on Discord, before 2.4 threads
-do not cross.
+Manage Webhooks, Manage Threads, Create Public Threads and Send Messages in
+Threads (permission integer `326954773568`, Harmony 1.9.10). Communities that
+linked earlier lack the newer permissions until they click **Add to Discord**
+again: before version 2.2 deletions on Harmony stay on Discord, before 2.4
+threads do not cross, before 2.9 the lock, close, pin and tags of forum posts
+made on Harmony stay on Harmony.
 
 Harmony's custom emoji are uploaded to the instance bot's application and
 shared by every community: one map in `/data/app-emojis/<application id>.json`.

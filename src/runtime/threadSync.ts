@@ -22,6 +22,7 @@ export interface ThreadAnchor {
 
 type DiscordThreadLike = Pick<AnyThreadChannel, 'id' | 'name' | 'ownerId' | 'type'> & {
   createdTimestamp?: number | null
+  autoArchiveDuration?: number | null
   parentId?: string | null
   parent?: { type?: number } | null
   appliedTags?: string[]
@@ -157,6 +158,7 @@ export class ThreadSync {
           ...(createdAt ? { createdAt } : {}),
           ...(starterDiscordUserId ? { starterDiscordUserId } : {}),
           ...(appliedTags.length > 0 ? { appliedTags } : {}),
+          ...(thread.autoArchiveDuration ? { autoArchiveDuration: thread.autoArchiveDuration } : {}),
         })
       }
       let created

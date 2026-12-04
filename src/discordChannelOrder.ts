@@ -10,15 +10,20 @@ export interface DiscordCategoryPlan {
 export interface DiscordChannelPlan {
   discordId: string
   name: string
-  harmonyType: 0 | 1
+  /** 0 text, 1 voice, 15 forum. */
+  harmonyType: 0 | 1 | 15
+  /** A forum's guidelines (Discord topic); Harmony keeps 1024 characters. */
+  topic?: string | null
   discordCategoryId: string | null
   discordCategoryName: string | null
   position: number
 }
 
+/** `includeForums`: Discord forums too, as Harmony forums (a gateway with forums, Harmony 1.9.10). */
 export function buildDiscordStructurePlan(
   guild: Guild,
   includeVoice: boolean,
+  includeForums = false,
 ): { categories: DiscordCategoryPlan[]; channels: DiscordChannelPlan[] } {
   const categories: DiscordCategoryPlan[] = []
   const channels: DiscordChannelPlan[] = []
@@ -32,14 +37,17 @@ export function buildDiscordStructurePlan(
       })
       continue
     }
-    if (ch.type !== ChannelType.GuildText && ch.type !== ChannelType.GuildVoice) continue
+    const forum = ch.type === ChannelType.GuildForum
+    if (ch.type !== ChannelType.GuildText && ch.type !== ChannelType.GuildVoice && !forum) continue
     if (ch.type === ChannelType.GuildVoice && !includeVoice) continue
+    if (forum && !includeForums) continue
 
     const parent = ch.parentId ? guild.channels.cache.get(ch.parentId) : null
     channels.push({
       discordId: ch.id,
       name: ch.name,
-      harmonyType: ch.type === ChannelType.GuildVoice ? 1 : 0,
+      harmonyType: ch.type === ChannelType.GuildVoice ? 1 : forum ? 15 : 0,
+      ...(forum ? { topic: ch.topic ?? null } : {}),
       discordCategoryId: ch.parentId ?? null,
       discordCategoryName:
         parent && parent.type === ChannelType.GuildCategory ? parent.name : null,
@@ -68,6 +76,7 @@ export async function syncDiscordStructureOrderToHarmony(opts: {
   harmonyClient: HarmonyClient
   getHarmonyChannelId: (discordChannelId: string) => string | null
   includeVoice?: boolean
+  includeForums?: boolean
 }): Promise<{ categoriesUpdated: number; channelsUpdated: number; failures: string[] }> {
   const { guild, serverId, harmonyClient, getHarmonyChannelId } = opts
   const includeVoice = opts.includeVoice ?? true
@@ -78,6 +87,7 @@ export async function syncDiscordStructureOrderToHarmony(opts: {
   const { categories: discordCategories, channels: discordChannels } = buildDiscordStructurePlan(
     guild,
     includeVoice,
+    opts.includeForums ?? false,
   )
 
   const harmonyCategories = await harmonyClient.getServerCategories(serverId).catch(() => [])

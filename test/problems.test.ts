@@ -206,6 +206,7 @@ describe('buildStatusPayload', () => {
       guilds: [],
       harmony: { connected: false },
       problems: [{ code: 'no_guild' }],
+      features: ['forums'],
     })
   })
 })

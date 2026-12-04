@@ -1,5 +1,13 @@
-import { ChannelFlags, ChannelType } from 'discord.js'
-import type { HarmonyClient, HarmonyForum, HarmonyForumTag, HarmonyThread, HarmonyThreadPatch } from '../HarmonyClient.js'
+import { ChannelFlags, ChannelType, ForumLayoutType, SortOrderType } from 'discord.js'
+import { autoArchiveDuration } from '../HarmonyClient.js'
+import type {
+  HarmonyClient,
+  HarmonyForum,
+  HarmonyForumSettings,
+  HarmonyForumTag,
+  HarmonyThread,
+  HarmonyThreadPatch,
+} from '../HarmonyClient.js'
 import { BoundedMap } from '../utils/BoundedMap.js'
 import { errorText } from '../log.js'
 import { threadName } from './threadSync.js'
@@ -77,6 +85,8 @@ interface PostState {
   locked: boolean
   pinned: boolean
   applied_tags: string[]
+  /** Undefined from a gateway before 1.9.10's auto_archive_duration. */
+  auto_archive_duration?: number
 }
 
 export interface ForumSyncDeps {
@@ -89,6 +99,22 @@ export interface ForumSyncDeps {
 
 export function isDiscordForum(channel: { type?: number } | null | undefined): boolean {
   return channel?.type === ChannelType.GuildForum
+}
+
+/** A Discord forum's settings as Harmony's forum takes them; a custom default reaction is left out. */
+export function discordForumSettings(forum: {
+  flags?: { has(bit: number): boolean } | null
+  defaultSortOrder?: number | null
+  defaultForumLayout?: number | null
+  defaultReactionEmoji?: { id: string | null; name: string | null } | null
+}): HarmonyForumSettings {
+  const reaction = forum.defaultReactionEmoji
+  return {
+    require_tag: !!forum.flags?.has(ChannelFlags.RequireTag),
+    default_sort: forum.defaultSortOrder === SortOrderType.CreationDate ? 'creation' : 'activity',
+    default_layout: forum.defaultForumLayout === ForumLayoutType.GalleryView ? 'gallery' : 'list',
+    default_reaction_emoji: reaction && !reaction.id && reaction.name ? reaction.name : null,
+  }
 }
 
 /** Tags pair by name: Unicode-normalized, trimmed, case-insensitive. */
@@ -218,6 +244,7 @@ function stateOf(thread: HarmonyThread): PostState {
     locked: !!thread.locked,
     pinned: !!thread.pinned,
     applied_tags: Array.isArray(thread.applied_tags) ? thread.applied_tags : [],
+    auto_archive_duration: thread.auto_archive_duration,
   }
 }
 
@@ -529,6 +556,10 @@ export class ForumSync {
     if (!!before.archived !== !!after.archived && !!after.archived !== current.archived && !isAutoArchived(after)) {
       patch.archived = !!after.archived
     }
+    const duration = autoArchiveDuration(after.autoArchiveDuration)
+    if (duration && before.autoArchiveDuration !== after.autoArchiveDuration && duration !== current.auto_archive_duration) {
+      patch.auto_archive_duration = duration
+    }
     if (forum && discord) {
       const pinned = isPinnedPost(after)
       if (isPinnedPost(before) !== pinned && pinned !== current.pinned) patch.pinned = pinned
@@ -571,7 +602,8 @@ export class ForumSync {
         if (!sameList(tags, post.appliedTags)) others.appliedTags = tags
       }
     }
-    const archive = !!thread.archived !== !!post.archived ? !!thread.archived : undefined
+    // Harmony's inactivity close stays on Harmony; Discord runs its own timer.
+    const archive = !!thread.archived !== !!post.archived && !(thread.archived && thread.auto_archived) ? !!thread.archived : undefined
     if (Object.keys(others).length === 0 && archive === undefined) return
 
     try {

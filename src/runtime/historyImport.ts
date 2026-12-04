@@ -1,5 +1,6 @@
 import { MessageType, type GuildMember, type Message as DiscordMessage } from 'discord.js'
-import { BridgeApiError, type BridgeApi, type ImportBatchResult, type ImportJob, type ImportMessage } from '../v2/BridgeApi.js'
+import { BridgeApiError, type BridgeApi, type ImportBatchResult, type ImportJob, type ImportMessage, type ImportThreadBody } from '../v2/BridgeApi.js'
+import { autoArchiveDuration } from '../HarmonyClient.js'
 import { abortableSleep } from '../http.js'
 import { errorText, type Logger } from '../log.js'
 import type { Problem } from '../problems.js'
@@ -27,8 +28,22 @@ export interface ImportThreadLike {
   locked: boolean | null
   /** Discord channel type; private threads (12) are never imported. */
   type?: number
-  /** When Discord last archived the thread, in ms. */
+  /** When Discord last archived or reopened the thread, in ms. */
   archiveTimestamp?: number | null
+  /** Minutes without activity before Discord archives it. */
+  autoArchiveDuration?: number | null
+  lastMessageId?: string | null
+  /** A forum post's Discord tag ids. */
+  appliedTags?: string[] | null
+  /** Channel flags; a forum post's pin is ChannelFlags.Pinned. */
+  flags?: { has(bit: number): boolean } | null
+}
+
+/** What a forum post carries besides its messages, as Harmony takes it. */
+export interface ImportForumPost {
+  /** Harmony tag ids of the post's Discord tags. */
+  appliedTags: string[]
+  pinned: boolean
 }
 
 export interface ThreadListPage {
@@ -84,6 +99,8 @@ export interface HistoryImporterDeps {
   fetchThread?(channelId: string, threadId: string): Promise<ImportThreadLike | null>
   /** Who started the thread, as Harmony gets it. Rejects when Discord could not say. */
   threadStarter(thread: ImportThreadLike): Promise<ImportThreadStarter>
+  /** The tags and pin of a post of a Discord forum; null for a thread of a text channel. */
+  forumPost?(job: ImportJob, thread: ImportThreadLike): Promise<ImportForumPost | null>
   /** Opted-out Discord users of the server. Absent on a gateway without the privacy routes. */
   optOuts?: {
     /** Reads the list from Harmony. A run does not start on a list it could not read. */
@@ -201,6 +218,22 @@ export function importUnsupported(message: string): Error {
 }
 
 const snowflakeTime = (id: string) => new Date(Number((BigInt(id) >> 22n) + DISCORD_EPOCH_MS))
+
+/**
+ * The thread's auto-archive duration and, open, its last activity: the later of its last message and
+ * its last reopen, from which Discord counts the duration. Harmony 1.9.10 closes the thread at the
+ * same time.
+ */
+function idleTime(thread: ImportThreadLike): Pick<ImportThreadBody, 'auto_archive_duration' | 'last_active_at'> {
+  const duration = autoArchiveDuration(thread.autoArchiveDuration)
+  if (!duration) return {}
+  if (thread.archived) return { auto_archive_duration: duration }
+  const lastMessage = thread.lastMessageId && /^[0-9]{1,20}$/.test(thread.lastMessageId) ? snowflakeTime(thread.lastMessageId).getTime() : 0
+  const active = Math.max(lastMessage, thread.archiveTimestamp ?? 0)
+  return active > 0
+    ? { auto_archive_duration: duration, last_active_at: new Date(active).toISOString() }
+    : { auto_archive_duration: duration }
+}
 /** The smallest snowflake of a millisecond. */
 export const snowflakeAt = (ms: number): string => String((BigInt(Math.max(ms, Number(DISCORD_EPOCH_MS))) - DISCORD_EPOCH_MS) << 22n)
 const newer = (a: string, b: string): boolean => BigInt(a) > BigInt(b)
@@ -461,6 +494,11 @@ export class HistoryImporter {
     // A read of the parent channel: losing access there ends the job, not this thread.
     const starterAuthor = await this.discordCall(run, () => this.deps.starterMessageAuthor(channelId, thread.id))
     const starter = await this.discordCall(run, () => this.deps.threadStarter(thread))
+    // Tags a lookup could not map are left off; the post itself still comes.
+    const post = await this.deps.forumPost?.(job, thread).catch((error: unknown) => {
+      this.deps.log.debug(`History import ${job.id}: tags of post ${thread.id} not read: ${errorText(error)}`)
+      return null
+    }) ?? null
     const invalidThread = (e: BridgeApiError) => e.status === 400 && e.code === 'invalid_thread'
     let harmonyThreadId: string
     try {
@@ -475,6 +513,8 @@ export class HistoryImporter {
         discord_user: starter.discordUser,
         archived: thread.archived ?? false,
         locked: thread.locked ?? false,
+        ...(post ? { applied_tags: post.appliedTags, pinned: post.pinned } : {}),
+        ...idleTime(thread),
       }, { signal }), invalidThread)
     } catch (error) {
       if (error instanceof BridgeApiError && invalidThread(error)) {

@@ -168,6 +168,14 @@ export interface ImportThreadBody {
   discord_user?: Record<string, unknown> | null
   archived: boolean
   locked: boolean
+  /** A forum post's Harmony tag ids, at most 5 (Harmony 1.9.10). */
+  applied_tags?: string[]
+  /** A forum post Discord pins (Harmony 1.9.10). */
+  pinned?: boolean
+  /** The Discord thread's auto-archive duration in minutes (Harmony 1.9.10). */
+  auto_archive_duration?: number
+  /** An open thread's last activity on Discord: its last message or reopen (Harmony 1.9.10). */
+  last_active_at?: string
 }
 
 export class BridgeApiError extends Error {

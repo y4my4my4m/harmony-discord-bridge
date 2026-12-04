@@ -168,6 +168,10 @@ export interface HarmonyThread {
   parent_message_id: string
   name: string
   archived: boolean
+  /** Harmony 1.9.10: closed by Harmony's inactivity timer, not by a person. */
+  auto_archived?: boolean
+  /** Harmony 1.9.10: minutes without a message before Harmony closes it. */
+  auto_archive_duration?: number
   locked: boolean
   discord_thread_id: string | null
   /** Forum posts (Harmony 1.9.10): tag ids of the post's forum, at most 5. */
@@ -196,6 +200,15 @@ export interface HarmonyForum {
   tags: HarmonyForumTag[]
 }
 
+/** Fields of PATCH /channels/:id/forum; absent fields stay. */
+export interface HarmonyForumSettings {
+  require_tag?: boolean
+  default_sort?: 'activity' | 'creation'
+  default_layout?: 'list' | 'gallery'
+  /** A unicode emoji, or null for none. */
+  default_reaction_emoji?: string | null
+}
+
 /** Fields of PATCH /threads/:id; absent fields stay. */
 export interface HarmonyThreadPatch {
   name?: string
@@ -203,6 +216,16 @@ export interface HarmonyThreadPatch {
   locked?: boolean
   pinned?: boolean
   applied_tags?: string[]
+  /** Minutes: 60, 1440, 4320 or 10080. */
+  auto_archive_duration?: number
+}
+
+/** Discord's thread auto-archive durations, in minutes; Harmony 1.9.10 takes the same four. */
+export const AUTO_ARCHIVE_DURATIONS: readonly number[] = [60, 1440, 4320, 10080]
+
+/** `minutes` when Discord and Harmony both take it, else undefined. */
+export function autoArchiveDuration(minutes: number | null | undefined): number | undefined {
+  return typeof minutes === 'number' && AUTO_ARCHIVE_DURATIONS.includes(minutes) ? minutes : undefined
 }
 
 export class HarmonyClient extends EventEmitter {
@@ -562,6 +585,8 @@ export class HarmonyClient extends EventEmitter {
       starterDiscordUserId?: string | null
       /** In a forum (Harmony 1.9.10) the thread is a post carrying these tags of the forum. */
       appliedTags?: string[] | null
+      /** The Discord thread's, so Harmony 1.9.10 closes the thread when Discord does. */
+      autoArchiveDuration?: number | null
     } = {},
   ): Promise<HarmonyThread> {
     return this.sendJson('POST', `/channels/${channelId}/threads`, {
@@ -575,6 +600,7 @@ export class HarmonyClient extends EventEmitter {
       ...(opts.createdAt ? { created_at: opts.createdAt } : {}),
       ...(opts.starterDiscordUserId ? { starter_discord_user_id: opts.starterDiscordUserId } : {}),
       ...(opts.appliedTags && opts.appliedTags.length > 0 ? { applied_tags: opts.appliedTags } : {}),
+      ...(autoArchiveDuration(opts.autoArchiveDuration) ? { auto_archive_duration: opts.autoArchiveDuration } : {}),
     }, 'Failed to create thread')
   }
 
@@ -597,6 +623,17 @@ export class HarmonyClient extends EventEmitter {
     const response = await this.request(`/channels/${channelId}/forum`)
     if (response.status === 404) return null
     await this.expectOk(response, 'Failed to read forum')
+    return response.json() as Promise<HarmonyForum>
+  }
+
+  /**
+   * A forum's settings (Harmony 1.9.10), by a bridge pairing it. Answers the forum, or null when the
+   * gateway has no such route or the channel is no forum.
+   */
+  async updateForumSettings(channelId: string, settings: HarmonyForumSettings): Promise<HarmonyForum | null> {
+    const response = await this.request(`/channels/${channelId}/forum`, { method: 'PATCH', body: JSON.stringify(settings) })
+    if (response.status === 404) return null
+    await this.expectOk(response, 'Failed to update forum settings')
     return response.json() as Promise<HarmonyForum>
   }
 
@@ -733,7 +770,8 @@ export class HarmonyClient extends EventEmitter {
     serverId: string,
     opts: {
       name: string
-      type?: 0 | 1
+      /** 0 text, 1 voice, 15 forum (Harmony 1.9.10). */
+      type?: 0 | 1 | 15
       categoryId?: string | null
       description?: string | null
       order?: number

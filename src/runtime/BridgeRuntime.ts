@@ -24,6 +24,7 @@ import {
   type PartialMessage,
   type AnyThreadChannel,
   type ForumChannel,
+  ChannelFlags,
 } from 'discord.js'
 import { CAPABILITY, HarmonyClient, HarmonyHttpError, isAuthorOptedOut, isAutomodBlocked, isDiscordMessageTaken, isForumPostRequired, isReplyOutOfScope } from '../HarmonyClient.js'
 import type { HarmonyForum, HarmonyThread } from '../HarmonyClient.js'
@@ -73,7 +74,7 @@ import { ReactionLedger } from '../utils/reactionLedger.js'
 import { ServerEmojiLinks } from './serverEmojiLinks.js'
 import { ServerStickerLinks } from './serverStickerLinks.js'
 import { OptOutList } from './optOuts.js'
-import { isImportableMessage, type ImportThreadStarter } from './historyImport.js'
+import { isImportableMessage, type ImportForumPost, type ImportThreadStarter } from './historyImport.js'
 import { resolveDeliveryMode } from '../utils/deliveryMode.js'
 import type { FetchLike } from '../http.js'
 import { Logger, errorText } from '../log.js'
@@ -2226,6 +2227,25 @@ export class BridgeRuntime {
    * last two is imported as 'Thread'. Rejects when Discord could not answer whether the starter is
    * a member, so the importer retries.
    */
+  /**
+   * The Harmony tags and pin of a post of the paired Discord forum, for the history import; null when
+   * the Discord channel is no forum. Tags map by name onto the Harmony forum, none onto a text channel.
+   */
+  async forumPostForImport(
+    discordChannelId: string,
+    harmonyChannelId: string,
+    thread: { appliedTags?: string[] | null; flags?: { has(bit: number): boolean } | null },
+  ): Promise<ImportForumPost | null> {
+    const client = this.discord
+    if (!client) return null
+    const channel = await this.fetchPairedChannel(client, discordChannelId).catch(() => null)
+    if (!isDiscordForum(channel)) return null
+    const forum = channel as unknown as DiscordForumLike
+    await this.ensureForumPair(forum, harmonyChannelId)
+    const appliedTags = await this.forums.harmonyTagsForPost({ appliedTags: thread.appliedTags ?? [] }, forum, harmonyChannelId)
+    return { appliedTags, pinned: !!thread.flags?.has(ChannelFlags.Pinned) }
+  }
+
   async threadStarterForImport(thread: { id: string; ownerId: string | null }): Promise<ImportThreadStarter> {
     const ownerId = thread.ownerId
     if (!ownerId || ownerId === this.discord?.user?.id) return { discordUser: null, plainTitle: false }

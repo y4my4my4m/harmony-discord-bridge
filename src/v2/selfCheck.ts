@@ -85,7 +85,12 @@ export interface StatusPayload {
   guilds: DiscordGuildView[]
   harmony: { connected: boolean }
   problems: Problem[]
+  /** What this bridge relays beyond text and voice; Harmony 1.9.10 offers forum pairs to a bridge listing 'forums'. */
+  features: string[]
 }
+
+/** BRIDGE_FEATURES of Harmony's bot gateway (bridgeConfig.ts) this bridge supports. */
+export const BRIDGE_FEATURES = ['forums']
 
 export function buildStatusPayload(input: {
   version: string
@@ -108,5 +113,6 @@ export function buildStatusPayload(input: {
     guilds: input.guilds ?? [],
     harmony: { connected: input.harmonyConnected },
     problems: input.problems,
+    features: [...BRIDGE_FEATURES],
   }
 }

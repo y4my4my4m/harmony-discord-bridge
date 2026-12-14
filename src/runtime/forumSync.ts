@@ -582,12 +582,21 @@ export class ForumSync {
   /**
    * Harmony's thread changed (THREAD_UPDATE): the Discord post takes its title, lock, close, pin and
    * tags where they differ. `discord` is the forum; null for a Discord text channel's thread.
+   * `keepName`: the post's Discord owner opted out and Harmony titles it 'Thread'; the Discord title
+   * changes only for a rename seen on Harmony.
    */
-  async onHarmonyThreadUpdate(thread: HarmonyThread, post: DiscordPostLike, discord: DiscordForumLike | null): Promise<void> {
+  async onHarmonyThreadUpdate(
+    thread: HarmonyThread,
+    post: DiscordPostLike,
+    discord: DiscordForumLike | null,
+    opts: { keepName?: boolean } = {},
+  ): Promise<void> {
+    const seen = this.posts.get(thread.id)
     this.noteHarmonyThread(thread)
     const others: DiscordPostEdit = {}
     const name = threadName(thread.name)
-    if (thread.name && name !== post.name) others.name = name
+    const renamed = !opts.keepName || (!!seen && seen.name !== thread.name)
+    if (thread.name && renamed && name !== post.name) others.name = name
     if (!!thread.locked !== !!post.locked) others.locked = !!thread.locked
     let pinning = false
     if (discord) {

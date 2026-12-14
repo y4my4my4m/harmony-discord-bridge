@@ -2973,7 +2973,9 @@ export class BridgeRuntime {
         this.forums.noteHarmonyThread(thread)
         return
       }
-      await this.forums.onHarmonyThreadUpdate(thread, post as unknown as DiscordPostLike, forum)
+      await this.forums.onHarmonyThreadUpdate(thread, post as unknown as DiscordPostLike, forum, {
+        keepName: !!post.ownerId && this.optOuts.has(post.ownerId),
+      })
     } catch (error) {
       if (!this.noteDrop('Harmony thread → Discord', error)) {
         this.log.error(`Failed to bridge Harmony thread ${thread.id} update: ${errorText(error)}`)

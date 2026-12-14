@@ -470,7 +470,8 @@ Other messages:
     sent to Harmony, and a history import skips them. Opting out also removes
     them from the Harmony server's Discord member list, and their presence is
     no longer sent. When another member mentions them, the mention reaches
-    Harmony as plain text. Deleting a message on Discord still deletes its
+    Harmony as plain text. A thread or forum post they start is titled
+    "Thread" on Harmony and keeps their title on Discord. Deleting a message on Discord still deletes its
     Harmony copy. Messages already on Harmony stay.
   - `erase`: deletes their bridged and imported messages on Harmony for this
     server and opts them out. It asks first and cannot be undone. Their

@@ -513,10 +513,10 @@ describe('Harmony forum posts → Discord', () => {
 })
 
 describe('post state', () => {
-  async function paired() {
+  async function paired(ownerId: string | null = null) {
     const ctx = await setup()
     await harmonyUp(ctx.runtime)
-    const post = fakePost(ctx.client, ctx.forum, 'dp-5', { name: 'Paired', appliedTags: ['dt-bug'] })
+    const post = fakePost(ctx.client, ctx.forum, 'dp-5', { name: 'Paired', appliedTags: ['dt-bug'], ownerId })
     ctx.rt.threads.remember('dp-5', 'ht-5')
     ctx.h.getThread.mockResolvedValue(thread({ id: 'ht-5', name: 'Paired', applied_tags: ['ht-bug'], discord_thread_id: 'dp-5' }))
     return { ...ctx, post }
@@ -544,6 +544,32 @@ describe('post state', () => {
     await vi.advanceTimersByTimeAsync(0)
 
     expect(post.edit.mock.calls.map((c: any[]) => c[0])).toEqual([{ name: 'Renamed', archived: false }, { archived: true }])
+  })
+
+  it("THREAD_UPDATE keeps the Discord title of an opted-out member's post; a rename on Harmony reaches it", async () => {
+    const { runtime, rt, post } = await paired('du-1')
+    rt.optOuts.add('du-1')
+
+    // Harmony titles the post of a member who opted out 'Thread'.
+    runtime.harmony.emit('threadUpdate', thread({ id: 'ht-5', name: 'Thread', locked: true, applied_tags: ['ht-bug'], discord_thread_id: 'dp-5' }))
+    await flush()
+    runtime.harmony.emit('threadUpdate', thread({ id: 'ht-5', name: 'Thread', locked: false, applied_tags: ['ht-bug'], discord_thread_id: 'dp-5' }))
+    await flush()
+    expect(post.edit.mock.calls.map((c: any[]) => c[0])).toEqual([{ locked: true }, { locked: false }])
+    expect(post.name).toBe('Paired')
+
+    runtime.harmony.emit('threadUpdate', thread({ id: 'ht-5', name: 'Release plan', locked: false, applied_tags: ['ht-bug'], discord_thread_id: 'dp-5' }))
+    await flush()
+    expect(post.edit).toHaveBeenLastCalledWith({ name: 'Release plan' })
+    expect(post.name).toBe('Release plan')
+  })
+
+  it('THREAD_UPDATE of a post whose owner did not opt out gives the Discord post its Harmony title', async () => {
+    const { runtime, post } = await paired('du-2')
+
+    runtime.harmony.emit('threadUpdate', thread({ id: 'ht-5', name: 'Thread', locked: true, applied_tags: ['ht-bug'], discord_thread_id: 'dp-5' }))
+    await flush()
+    expect(post.edit).toHaveBeenCalledWith({ name: 'Thread', locked: true })
   })
 
   it("THREAD_UPDATE closed by Harmony's inactivity timer leaves the Discord post open", async () => {

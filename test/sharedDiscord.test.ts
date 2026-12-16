@@ -133,6 +133,24 @@ describe('SharedDiscordClient routing', () => {
     await shared.stop()
   })
 
+  it("hands a raw THREAD_UPDATE to its guild's bridge and no other raw packet to any", async () => {
+    const { shared, clients } = harness()
+    const a = sink('gA')
+    const b = sink('gB')
+    shared.attach(a)
+    shared.attach(b)
+    await connect(shared, clients)
+    const client = clients[0]
+
+    client.emit(Events.Raw, { op: 0, t: 'THREAD_UPDATE', d: { id: 't1', guild_id: 'gB', parent_id: 'cB' } }, 0)
+    client.emit(Events.Raw, { op: 0, t: 'MESSAGE_CREATE', d: { id: 'm1', guild_id: 'gA', channel_id: 'cA' } }, 0)
+    client.emit(Events.Raw, { op: 11, t: null, d: null }, 0)
+
+    expect(a.received).toEqual([])
+    expect(b.received.map(([e, args]) => [e, (args[0] as any).d.id])).toEqual([[Events.Raw, 't1']])
+    await shared.stop()
+  })
+
   it('attributes REST rate limits to the guild of the route', async () => {
     const { shared, clients } = harness()
     const a = sink('gA')

@@ -23,7 +23,8 @@ import {
 import { describeProblem } from '../problems.js'
 import { DiscordAuthorLimiter } from './antiSpam.js'
 import { memberJoinedAt } from '../utils/discordUserMetadata.js'
-import { isAuthorOptedOut, isAutomodBlocked, HarmonyHttpError, type HarmonyEmojiSyncRow } from '../HarmonyClient.js'
+import { CAPABILITY, isAuthorOptedOut, isAutomodBlocked, HarmonyHttpError, type HarmonyEmojiSyncRow } from '../HarmonyClient.js'
+import { discordForumSettings, type DiscordForumLike } from './forumSync.js'
 import { errorText } from '../log.js'
 import { confirmAction } from './confirmPrompt.js'
 import { CONFLICT_HINT, DEFAULT_SYNC_MODE, planSync, syncConfirmLines, syncReportLines, SYNC_MODE_CHOICES, type SyncMode } from './expressionSync.js'
@@ -757,11 +758,18 @@ function cloneableDiscordRoles(guild: { roles: { cache: Map<string, DiscordRole>
     .sort((a, b) => b.position - a.position)
 }
 
+/** Harmony forums in clone-server and sync-order: the gateway has forums (Harmony 1.9.10). */
+function clonesForums(rt: BridgeRuntime): boolean {
+  return rt.harmony.hasCapability(CAPABILITY.forums)
+}
+
 /**
  * `/bridge clone-server`: mirror every text/voice Discord channel (under its
  * category) into Harmony and pair them. Additive: existing pairs stay,
- * Harmony channels with the same name are reused. With clone_roles, Discord
- * roles are recreated (matched by name) with mapped permissions.
+ * Harmony channels with the same name and kind are reused. With clone_roles, Discord
+ * roles are recreated (matched by name) with mapped permissions. A Discord forum
+ * becomes a Harmony forum with its guidelines; once paired, a forum this run created
+ * takes the Discord forum's settings and tags.
  * The Harmony bot needs manage_channels; the gateway enforces it.
  *
  * A channel hidden from @everyone on Discord is hidden from @everyone on
@@ -784,7 +792,8 @@ async function runBridgeCloneServer(rt: BridgeRuntime, command: ChatInputCommand
 
   await guild.channels.fetch()
 
-  const { categories: discordCategories, channels: planned } = buildDiscordStructurePlan(guild, includeVoice)
+  const forums = clonesForums(rt)
+  const { categories: discordCategories, channels: planned } = buildDiscordStructurePlan(guild, includeVoice, forums)
 
   const alreadyMapped = new Set(rt.dir.getAllMappings(guild.id).map(m => m.discord))
   const toCreate = planned.filter(p => !alreadyMapped.has(p.discordId))
@@ -818,13 +827,18 @@ async function runBridgeCloneServer(rt: BridgeRuntime, command: ChatInputCommand
   const harmonyChannels = await rt.harmony.getServerChannels(harmonyServerId).catch(() => [])
   const harmonyChannelByName = new Map<string, any>()
   for (const c of harmonyChannels) harmonyChannelByName.set(c.name, c)
+  // A forum is reused for a forum only, and a text or voice channel for neither (type 15 both sides).
+  const reusable = (p: { name: string; harmonyType: number }) => {
+    const c = harmonyChannelByName.get(p.name)
+    return c && (c.type === 15) === (p.harmonyType === 15) ? c : null
+  }
 
   if (dryRun) {
     const lines: string[] = [`**Dry run** - ${toCreate.length} channel(s) would be processed:`]
     const categoriesNeeded = new Set<string>()
     for (const p of toCreate) {
-      const reuse = harmonyChannelByName.get(p.name)
-      const action = reuse ? `reuse Harmony \`${reuse.id.slice(0, 8)}...\`` : 'create Harmony channel'
+      const reuse = reusable(p)
+      const action = reuse ? `reuse Harmony \`${reuse.id.slice(0, 8)}...\`` : p.harmonyType === 15 ? 'create Harmony forum' : 'create Harmony channel'
       const cat = p.discordCategoryName ? `under category **${p.discordCategoryName}**` : ''
       if (p.discordCategoryName && !categoryIdByName.has(p.discordCategoryName)) {
         categoriesNeeded.add(p.discordCategoryName)
@@ -852,6 +866,8 @@ async function runBridgeCloneServer(rt: BridgeRuntime, command: ChatInputCommand
   let categoriesOrderUpdated = 0
   const failures: string[] = []
   const newPairs: NewPair[] = []
+  /** Discord forum id -> the Harmony forum this run created for it. */
+  const createdForums = new Map<string, string>()
 
   for (const cat of discordCategories) {
     try {
@@ -905,7 +921,7 @@ async function runBridgeCloneServer(rt: BridgeRuntime, command: ChatInputCommand
     let harmonyChannelId: string
     try {
       const harmonyCategoryId = p.discordCategoryName ? categoryIdByName.get(p.discordCategoryName) ?? null : null
-      const reuse = harmonyChannelByName.get(p.name)
+      const reuse = reusable(p)
       if (reuse) {
         harmonyChannelId = reuse.id
         reused++
@@ -915,9 +931,11 @@ async function runBridgeCloneServer(rt: BridgeRuntime, command: ChatInputCommand
           type: p.harmonyType,
           categoryId: harmonyCategoryId,
           order: p.position,
+          ...(p.topic ? { description: p.topic.slice(0, 1024) } : {}),
         })
         harmonyChannelId = newCh.id
         created++
+        if (p.harmonyType === 15) createdForums.set(p.discordId, harmonyChannelId)
       }
     } catch (err) {
       failures.push(`\`#${p.name}\`: ${errorText(err)}`)
@@ -954,6 +972,22 @@ async function runBridgeCloneServer(rt: BridgeRuntime, command: ChatInputCommand
     failures.push(`pairing: ${errorText(err)}`)
   }
 
+  // A forum's settings and tags are written once it is paired: the gateway takes them only from
+  // the bridge pairing it.
+  let forumsSetUp = 0
+  for (const pair of added) {
+    const harmonyForumId = createdForums.get(pair.discord)
+    const forum = harmonyForumId ? discordChannel(pair.discord) as unknown as DiscordForumLike & Parameters<typeof discordForumSettings>[0] : undefined
+    if (!harmonyForumId || !forum) continue
+    try {
+      await rt.harmony.updateForumSettings(harmonyForumId, discordForumSettings(forum))
+      await rt.forums.reconcileTags(forum, harmonyForumId)
+      forumsSetUp++
+    } catch (err) {
+      failures.push(`forum \`#${pair.discordName ?? pair.discord}\`: ${errorText(err)}`)
+    }
+  }
+
   if (cloneRoles) {
     try {
       await rt.permissionSync.syncAllMappedChannelOverwrites(guild)
@@ -970,6 +1004,7 @@ async function runBridgeCloneServer(rt: BridgeRuntime, command: ChatInputCommand
       harmonyClient: rt.harmony,
       getHarmonyChannelId: (discordId) => rt.dir.getHarmonyChannel(discordId),
       includeVoice,
+      includeForums: forums,
     })
     failures.push(...orderSync.failures)
   } catch (err) {
@@ -980,6 +1015,7 @@ async function runBridgeCloneServer(rt: BridgeRuntime, command: ChatInputCommand
     `✅ Clone complete for **${guild.name}**`,
     `• Channels created: ${created}`,
     `• Channels reused (matched by name): ${reused}`,
+    ...(createdForums.size > 0 ? [`• Forums given their Discord tags and settings: ${forumsSetUp}`] : []),
     `• Private channels hidden from @everyone: ${hidden}`,
     `• Categories created: ${categoriesCreated}`,
     `• Category orders updated: ${categoriesOrderUpdated}`,
@@ -1026,6 +1062,7 @@ async function runBridgeSyncOrder(rt: BridgeRuntime, command: ChatInputCommandIn
       harmonyClient: rt.harmony,
       getHarmonyChannelId: (discordId) => rt.dir.getHarmonyChannel(discordId),
       includeVoice,
+      includeForums: clonesForums(rt),
     })
 
     const lines = [
@@ -1207,7 +1244,7 @@ async function startImportHistory(
     '• Every message and file in them is copied to Harmony, with its author and date.',
     '• Messages of people who left this server, of bots, and of members who opted out with `/bridge-privacy` are skipped.',
     '• There is no undo button: what is imported stays on Harmony until it is removed there.',
-    '• A pinned notice in each channel tells its members.',
+    '• A pinned notice in each channel, and a notice post in each forum, tells its members.',
     ...(hiddenLine ? [hiddenLine] : []),
   ])
   if (!(await confirmAction(command, prompt, undefined, rt.log))) return

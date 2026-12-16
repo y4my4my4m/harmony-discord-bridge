@@ -46,6 +46,8 @@ export const CAPABILITY = {
   stickerSync: 'bridge_sticker_sync',
   historyImport: 'bridge_history_import',
   privacy: 'bridge_privacy',
+  /** Harmony 1.9.10: forum routes, thread PATCH, THREAD_UPDATE and FORUM_UPDATE. */
+  forums: 'bridge_forums',
 } as const
 
 /** A relay Harmony's AutoMod refused (403 `{code: "AUTOMOD_BLOCKED"}`); final, not retried. */
@@ -74,6 +76,34 @@ export function isReplyOutOfScope(err: unknown): boolean {
  * A relay whose Discord message id another bot already stored in the channel
  * (409 `{code: "DISCORD_MESSAGE_ID_TAKEN"}`); final, not retried.
  */
+/** A message outside a thread sent to a Harmony forum (400 `{code: "FORUM_POST_REQUIRED"}`, Harmony 1.9.10); final. */
+export function isForumPostRequired(err: unknown): boolean {
+  return err instanceof HarmonyHttpError && err.status === 400 && err.code === 'FORUM_POST_REQUIRED'
+}
+
+/** A relay into a locked Harmony thread (403 "Thread is locked"); final, not retried. */
+export function isThreadLocked(err: unknown): boolean {
+  return err instanceof HarmonyHttpError && err.status === 403 && err.message === 'Thread is locked'
+}
+
+/**
+ * A write Harmony refuses the bridge's bot in a channel (403 without `code`: "Missing permission
+ * in this channel: <name>", "Missing permission: <flag>", "Channel not visible to this bot", "The
+ * channel is not bridged by this bot"). Refusals with a `code` (AutoMod, opt-out, timeout) and a
+ * locked thread are judged per message.
+ */
+export function isBotRefused(err: unknown): boolean {
+  return err instanceof HarmonyHttpError && err.status === 403 && !err.code && !isThreadLocked(err)
+}
+
+/**
+ * The bot lacks a channel permission. Every other isBotRefused answer can be one request's: a
+ * gateway before 1.9.10 answers 403 when its access read fails, a proxy for one message's text.
+ */
+export function isChannelPermissionRefused(err: unknown): boolean {
+  return isBotRefused(err) && (err as HarmonyHttpError).message.startsWith('Missing permission in this channel: ')
+}
+
 export function isDiscordMessageTaken(err: unknown): boolean {
   return err instanceof HarmonyHttpError && err.status === 409 && err.code === 'DISCORD_MESSAGE_ID_TAKEN'
 }
@@ -161,8 +191,64 @@ export interface HarmonyThread {
   parent_message_id: string
   name: string
   archived: boolean
+  /** Harmony 1.9.10: closed by Harmony's inactivity timer, not by a person. */
+  auto_archived?: boolean
+  /** Harmony 1.9.10: minutes without a message before Harmony closes it. */
+  auto_archive_duration?: number
   locked: boolean
   discord_thread_id: string | null
+  /** Forum posts (Harmony 1.9.10): tag ids of the post's forum, at most 5. */
+  applied_tags?: string[]
+  /** Forum posts (Harmony 1.9.10): one per forum. */
+  pinned?: boolean
+}
+
+/** A tag of a Harmony forum (Harmony 1.9.10 forum_tags). Name 1 to 20 characters. */
+export interface HarmonyForumTag {
+  id: string
+  name: string
+  /** Unicode emoji, or null. */
+  emoji: string | null
+  /** Server emoji id, or null; never set together with `emoji`. */
+  emoji_id: string | null
+  /** Applying or removing it needs MANAGE_THREADS. */
+  moderated: boolean
+  position: number
+}
+
+/** A Harmony forum channel (channels.type 15) as GET /channels/:id/forum answers it. */
+export interface HarmonyForum {
+  channel_id: string
+  require_tag: boolean
+  tags: HarmonyForumTag[]
+}
+
+/** Fields of PATCH /channels/:id/forum; absent fields stay. */
+export interface HarmonyForumSettings {
+  require_tag?: boolean
+  default_sort?: 'activity' | 'creation'
+  default_layout?: 'list' | 'gallery'
+  /** A unicode emoji, or null for none. */
+  default_reaction_emoji?: string | null
+}
+
+/** Fields of PATCH /threads/:id; absent fields stay. */
+export interface HarmonyThreadPatch {
+  name?: string
+  archived?: boolean
+  locked?: boolean
+  pinned?: boolean
+  applied_tags?: string[]
+  /** Minutes: 60, 1440, 4320 or 10080. */
+  auto_archive_duration?: number
+}
+
+/** Discord's thread auto-archive durations, in minutes; Harmony 1.9.10 takes the same four. */
+export const AUTO_ARCHIVE_DURATIONS: readonly number[] = [60, 1440, 4320, 10080]
+
+/** `minutes` when Discord and Harmony both take it, else undefined. */
+export function autoArchiveDuration(minutes: number | null | undefined): number | undefined {
+  return typeof minutes === 'number' && AUTO_ARCHIVE_DURATIONS.includes(minutes) ? minutes : undefined
 }
 
 export class HarmonyClient extends EventEmitter {
@@ -402,6 +488,16 @@ export class HarmonyClient extends EventEmitter {
         this.emit('bridgeConfigUpdate', data)
         break
 
+      // Harmony 1.9.10: a thread's name, archive, lock, pin or tags changed.
+      case 'THREAD_UPDATE':
+        this.emit('threadUpdate', data as HarmonyThread)
+        break
+
+      // Harmony 1.9.10: a forum's settings or tag list changed.
+      case 'FORUM_UPDATE':
+        this.emit('forumUpdate', data as HarmonyForum)
+        break
+
       default:
         this.log.debug(`Unhandled Harmony event: ${eventType}`)
     }
@@ -510,6 +606,10 @@ export class HarmonyClient extends EventEmitter {
       discordUser?: Record<string, unknown> | null
       createdAt?: string | null
       starterDiscordUserId?: string | null
+      /** In a forum (Harmony 1.9.10) the thread is a post carrying these tags of the forum. */
+      appliedTags?: string[] | null
+      /** The Discord thread's, so Harmony 1.9.10 closes the thread when Discord does. */
+      autoArchiveDuration?: number | null
     } = {},
   ): Promise<HarmonyThread> {
     return this.sendJson('POST', `/channels/${channelId}/threads`, {
@@ -522,7 +622,63 @@ export class HarmonyClient extends EventEmitter {
       // starts on, opted out, or opted back in after writing; earlier versions ignore both.
       ...(opts.createdAt ? { created_at: opts.createdAt } : {}),
       ...(opts.starterDiscordUserId ? { starter_discord_user_id: opts.starterDiscordUserId } : {}),
+      ...(opts.appliedTags && opts.appliedTags.length > 0 ? { applied_tags: opts.appliedTags } : {}),
+      ...(autoArchiveDuration(opts.autoArchiveDuration) ? { auto_archive_duration: opts.autoArchiveDuration } : {}),
     }, 'Failed to create thread')
+  }
+
+  /**
+   * Changes a thread of a channel the bridge pairs (Harmony 1.9.10). Null when the gateway has no
+   * such route (before 1.9.10) or the thread is gone.
+   */
+  async updateThread(threadId: string, patch: HarmonyThreadPatch): Promise<HarmonyThread | null> {
+    const response = await this.request(`/threads/${threadId}`, { method: 'PATCH', body: JSON.stringify(patch) })
+    if (response.status === 404) return null
+    await this.expectOk(response, 'Failed to update thread')
+    return response.json() as Promise<HarmonyThread>
+  }
+
+  /**
+   * The forum a channel is (Harmony 1.9.10), or null: not a forum, or a gateway before forums.
+   * Throws on any other failure.
+   */
+  async getForum(channelId: string): Promise<HarmonyForum | null> {
+    const response = await this.request(`/channels/${channelId}/forum`)
+    if (response.status === 404) return null
+    await this.expectOk(response, 'Failed to read forum')
+    return response.json() as Promise<HarmonyForum>
+  }
+
+  /**
+   * A forum's settings (Harmony 1.9.10), by a bridge pairing it. Answers the forum, or null when the
+   * gateway has no such route or the channel is no forum.
+   */
+  async updateForumSettings(channelId: string, settings: HarmonyForumSettings): Promise<HarmonyForum | null> {
+    const response = await this.request(`/channels/${channelId}/forum`, { method: 'PATCH', body: JSON.stringify(settings) })
+    if (response.status === 404) return null
+    await this.expectOk(response, 'Failed to update forum settings')
+    return response.json() as Promise<HarmonyForum>
+  }
+
+  async createForumTag(
+    channelId: string,
+    tag: { name: string; emoji?: string | null; moderated?: boolean },
+  ): Promise<HarmonyForumTag> {
+    return this.sendJson('POST', `/channels/${channelId}/forum/tags`, tag, 'Failed to create forum tag')
+  }
+
+  async updateForumTag(
+    channelId: string,
+    tagId: string,
+    patch: { name?: string; emoji?: string | null; moderated?: boolean },
+  ): Promise<HarmonyForumTag> {
+    return this.sendJson('PATCH', `/channels/${channelId}/forum/tags/${tagId}`, patch, 'Failed to update forum tag')
+  }
+
+  async deleteForumTag(channelId: string, tagId: string): Promise<void> {
+    const response = await this.request(`/channels/${channelId}/forum/tags/${tagId}`, { method: 'DELETE' })
+    if (response.status === 404) return
+    await this.expectOk(response, 'Failed to delete forum tag')
   }
 
   /** The Harmony thread paired with a Discord thread, or null. */
@@ -637,7 +793,8 @@ export class HarmonyClient extends EventEmitter {
     serverId: string,
     opts: {
       name: string
-      type?: 0 | 1
+      /** 0 text, 1 voice, 15 forum (Harmony 1.9.10). */
+      type?: 0 | 1 | 15
       categoryId?: string | null
       description?: string | null
       order?: number

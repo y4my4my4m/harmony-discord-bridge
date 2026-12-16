@@ -77,6 +77,8 @@ function setup(opts: {
   threadStarter?: (thread: any) => Promise<{ discordUser: Record<string, unknown> | null; plainTitle: boolean }>
   /** fetchThread by id; default: the thread of that id on any listing page, else null. */
   fetchThread?: (id: string) => Promise<any>
+  /** A forum post's tags and pin; absent: a text channel's threads. */
+  forumPost?: (job: ImportJob, thread: any) => Promise<any>
 } = {}) {
   const all = opts.all ?? []
   const patches: Array<Record<string, unknown>> = []
@@ -140,6 +142,7 @@ function setup(opts: {
     starterMessageAuthor: vi.fn(async (_c: string, threadId: string) => (opts.starters?.has(threadId) ? 'u8' : null)),
     fetchThread,
     threadStarter: opts.threadStarter ?? vi.fn(async (t: any) => ({ discordUser: t.ownerId ? { id: t.ownerId } : null, plainTitle: false })),
+    ...(opts.forumPost ? { forumPost: opts.forumPost } : {}),
     ...(optOuts ? { optOuts } : {}),
     onStickerRefused,
     onImported,
@@ -1442,5 +1445,88 @@ describe('HistoryImporter review round 3', () => {
     const outcome = await Promise.race([running.then(r => r.result), new Promise(res => setTimeout(() => res('hung'), 50))])
     expect(outcome).not.toBe('hung')
     expect(posts).toEqual([])
+  })
+})
+
+describe('HistoryImporter on a Discord forum', () => {
+  const P1 = SNOW(600)
+  const P2 = SNOW(650)
+  const pinned = { has: (bit: number) => bit === 2 }
+
+  it('imports a forum: no messages of its own, its posts active then archived, each with its tags and pin', async () => {
+    const forumPost = vi.fn(async (_job: ImportJob, t: any) => ({
+      appliedTags: (t.appliedTags ?? []).map((id: string) => `h-${id}`),
+      pinned: t.flags?.has(2) ?? false,
+    }))
+    const { importer, api, posts, ensureNotice, j } = setup({
+      all: [],
+      threadPages: [
+        [thread(P2, { ownerId: 'u3', appliedTags: ['d-bug', 'd-help'], flags: pinned })],
+        [thread(P1, { ownerId: 'u4', archived: true, locked: true, appliedTags: [] })],
+      ],
+      threadMessages: { [P2]: threadMsgs(700, 2), [P1]: threadMsgs(800, 1) },
+      starters: new Set([P1, P2]),
+      forumPost,
+    })
+    api.importThread.mockImplementation(async (_id: string, body: any) => `ht-${body.discord_thread_id}`)
+    expect(await run(importer, j)).toBe('done')
+
+    expect(ensureNotice).toHaveBeenCalledTimes(1)
+    expect(api.importThread.mock.calls.map(c => c[1])).toEqual([
+      expect.objectContaining({ discord_thread_id: P2, applied_tags: ['h-d-bug', 'h-d-help'], pinned: true, archived: false, locked: false }),
+      expect.objectContaining({ discord_thread_id: P1, applied_tags: [], pinned: false, archived: true, locked: true }),
+    ])
+    // Only the posts' messages: the forum has none of its own.
+    expect(posts.map(p => p.length)).toEqual([2, 1])
+    expect(posts[0].every(m => m.thread_id === `ht-${P2}`)).toBe(true)
+    expect(forumPost.mock.calls.map(c => c[0].id)).toEqual(['job-1', 'job-1'])
+  })
+
+  it("sends each thread's auto-archive duration, and an open one's last activity on Discord", async () => {
+    const lastMessage = Date.parse('2026-12-01T00:00:00Z')
+    const lastMessageId = ((BigInt(lastMessage) - 1420070400000n) << 22n).toString()
+    const reopened = Date.parse('2026-12-02T00:00:00Z')
+    const { importer, api, j } = setup({
+      threadPages: [[
+        thread(P2, { autoArchiveDuration: 10080, lastMessageId, archiveTimestamp: lastMessage - 60_000 }),
+        thread(SNOW(660), { autoArchiveDuration: 1440, lastMessageId, archiveTimestamp: reopened }),
+        thread(P1, { archived: true, autoArchiveDuration: 4320, lastMessageId, archiveTimestamp: reopened }),
+        thread(SNOW(670), { autoArchiveDuration: 30 }),
+      ]],
+      threadMessages: { [P2]: threadMsgs(700, 1), [SNOW(660)]: threadMsgs(750, 1), [P1]: threadMsgs(800, 1), [SNOW(670)]: threadMsgs(850, 1) },
+    })
+    api.importThread.mockImplementation(async (_id: string, body: any) => `ht-${body.discord_thread_id}`)
+    expect(await run(importer, j)).toBe('done')
+
+    const idle = api.importThread.mock.calls.map(c => [c[1].discord_thread_id, c[1].auto_archive_duration, c[1].last_active_at])
+    expect(idle).toEqual([
+      [P2, 10080, '2026-12-01T00:00:00.000Z'],
+      [SNOW(660), 1440, '2026-12-02T00:00:00.000Z'],
+      [P1, 4320, undefined],
+      [SNOW(670), undefined, undefined],
+    ])
+  })
+
+  it('imports a post without tags when they cannot be read', async () => {
+    const { importer, api, j } = setup({
+      threadPages: [[thread(P1, { appliedTags: ['d-bug'] })]],
+      threadMessages: { [P1]: threadMsgs(800, 1) },
+      forumPost: async () => { throw new Error('Harmony forum unreadable') },
+    })
+    expect(await run(importer, j)).toBe('done')
+    expect(api.importThread.mock.calls[0][1]).not.toHaveProperty('applied_tags')
+    expect(api.importThread.mock.calls[0][1]).not.toHaveProperty('pinned')
+  })
+
+  it('refuses a private forum started from Harmony without the second consent', async () => {
+    const { importer, api, patches, j } = setup({
+      everyoneCanView: false,
+      jobOver: { requested_via: 'harmony', private_approved: false },
+      threadPages: [[thread(P1)]],
+      forumPost: async () => ({ appliedTags: [], pinned: false }),
+    })
+    expect(await run(importer, j)).toBe('failed')
+    expect(patches.find(p => p.state === 'failed')).toMatchObject({ error: 'discord_approval_required' })
+    expect(api.importThread).not.toHaveBeenCalled()
   })
 })

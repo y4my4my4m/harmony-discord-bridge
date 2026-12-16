@@ -36,6 +36,7 @@ export interface RuntimeLike {
   discordClientForImport?(): DiscordJsClient | null
   translateForImport?: BridgeRuntime['translateForImport']
   threadStarterForImport?: BridgeRuntime['threadStarterForImport']
+  forumPostForImport?: BridgeRuntime['forumPostForImport']
   forgetStickerLink?: BridgeRuntime['forgetStickerLink']
   forgetLookupMisses?: BridgeRuntime['forgetLookupMisses']
   /** Opted-out Discord users, kept in step with Harmony's list. */
@@ -210,6 +211,7 @@ export class V2Bridge {
       ...access,
       translate: (msg, member, o) => runtime.translateForImport!(msg, member, o),
       threadStarter: thread => runtime.threadStarterForImport!(thread),
+      forumPost: (job, thread) => runtime.forumPostForImport?.(job.discord_channel_id, job.harmony_channel_id, thread) ?? Promise.resolve(null),
       onStickerRefused: id => runtime.forgetStickerLink?.(id),
       onImported: ids => runtime.forgetLookupMisses?.(ids),
       optOuts: optOuts && {

@@ -2340,10 +2340,7 @@ export class BridgeRuntime {
     } catch (error) {
       // A title AutoMod refused is no failure of the bridge; the thread's messages count as blocked.
       if (isAutomodBlocked(error)) return
-      if (isBotRefused(error)) {
-        this.threads.refuse(thread, error, harmonyChannelId)
-        return
-      }
+      if (isBotRefused(error) && this.threads.refuse(thread, error, harmonyChannelId)) return
       if (!this.noteDrop('Discord thread → Harmony', error)) {
         this.log.error(`Failed to bridge Discord thread ${thread.id}: ${errorText(error)}`)
       }
@@ -2481,6 +2478,7 @@ export class BridgeRuntime {
       maybeStored = true
       const result = await this.withStickerFallback(stickerServerId, firstParts, buildParts, parts =>
         this.sendRelayed(harmonyChannelId, parts, metadata, replyTo, harmonyThreadId))
+      if (thread) this.threads.accepted(thread.id)
 
       // The gateway returns the message at top level (BotRestAPI.formatMessage).
       const harmonyMessageId = result?.id ?? result?.message?.id
@@ -2507,10 +2505,7 @@ export class BridgeRuntime {
         this.noteLockedThread(msg)
         return
       }
-      if (thread && isBotRefused(error)) {
-        this.threads.refuse(thread, error, harmonyChannelId)
-        return
-      }
+      if (thread && isBotRefused(error) && this.threads.refuse(thread, error, harmonyChannelId)) return
       if (isForumPostRequired(error)) {
         const harmonyChannelId = this.dir.getHarmonyChannel(this.discordPairId(msg.channelId, msg.channel))
         if (harmonyChannelId && !this.harmonyPostOnly.has(harmonyChannelId)) {
@@ -2967,7 +2962,8 @@ export class BridgeRuntime {
   /**
    * A THREAD_UPDATE of a thread discord.js holds no copy of (closed before the bridge started, or
    * swept from its cache 4 h after its close): discord.js caches it and emits no ThreadUpdate. Its
-   * Harmony post follows as for a cached one, measured against Harmony's state of the post.
+   * Harmony post opens or closes with it, and takes the fields that changed since ForumSync last saw
+   * the post.
    */
   private onDiscordRawThreadUpdate(raw: RawThread) {
     const client = this.discord
@@ -2983,7 +2979,7 @@ export class BridgeRuntime {
    */
   private async onDiscordThreadUpdate(before: AnyThreadChannel | null, after: AnyThreadChannel, state?: DiscordPostState) {
     // discord.js changes `after` in place as later events arrive.
-    const now = state ?? discordPostState(after as unknown as DiscordPostState)
+    let now = state ?? discordPostState(after as unknown as DiscordPostState)
     const then = before ? discordPostState(before as unknown as DiscordPostState) : null
     if (!this.harmony.hasCapability(CAPABILITY.forums)) return
     if (!after.parentId || isPrivateThread(after)) return
@@ -2993,6 +2989,12 @@ export class BridgeRuntime {
     const forum = isDiscordForum(after.parent) ? after.parent as unknown as DiscordForumLike : null
     // Threads of a text channel pair follow only into a Harmony forum, where they are posts.
     if (!forum && !(await this.forums.harmonyForum(harmonyChannelId))) return
+    const creating = this.threads.creating(after.id)
+    if (creating) {
+      await creating
+      // The creation reads the live thread: the state on arrival may be older than Harmony's post.
+      now = state ?? discordPostState(after as unknown as DiscordPostState)
+    }
     try {
       const harmonyThreadId = this.threads.knownHarmonyThread(after.id)
         ?? (await this.harmony.lookupThreadByDiscordId(harmonyChannelId, after.id))?.id

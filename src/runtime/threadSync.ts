@@ -1,5 +1,5 @@
 import { ChannelType, type AnyThreadChannel, type TextChannel } from 'discord.js'
-import { HarmonyHttpError, isAutomodBlocked, isBotRefused, type HarmonyClient } from '../HarmonyClient.js'
+import { HarmonyHttpError, isAutomodBlocked, isBotRefused, isChannelPermissionRefused, type HarmonyClient } from '../HarmonyClient.js'
 import { BoundedMap } from '../utils/BoundedMap.js'
 import { errorText } from '../log.js'
 
@@ -112,8 +112,13 @@ export class ThreadSync {
    * bot also lapses after REFUSAL_RETRY_MS.
    */
   private readonly refusals = new BoundedMap<string, { name: string; error: unknown; until: number }>(THREAD_PAIR_CAP)
-  /** Discord threads whose refusal of the bridge's bot was logged. */
-  private readonly refusalLogged = new BoundedMap<string, true>(THREAD_PAIR_CAP)
+  /** Discord threads whose refusal of the bridge's bot was logged: id → the line. */
+  private readonly refusalLogged = new BoundedMap<string, string>(THREAD_PAIR_CAP)
+  /**
+   * Discord threads with a refusal that names no channel permission, and no write Harmony took
+   * since: id → the first such refusal.
+   */
+  private readonly firstRefusals = new BoundedMap<string, unknown>(THREAD_PAIR_CAP)
 
   constructor(private readonly deps: ThreadSyncDeps) {}
 
@@ -128,23 +133,36 @@ export class ThreadSync {
   }
 
   /**
-   * Harmony refused the bridge's bot a write in `thread` (isBotRefused): nothing of the thread is
-   * asked for until it is renamed, REFUSAL_RETRY_MS pass, or the bridge restarts. Logged once per
-   * thread, with the permission Harmony names.
+   * Harmony refused the bridge's bot a write in `thread` (isBotRefused). A missing channel
+   * permission holds the thread at once; any other refusal holds it from the second in a row. Of a
+   * held thread nothing is asked for until it is renamed, REFUSAL_RETRY_MS pass, or the bridge
+   * restarts; the hold is logged once per answer. Returns whether the thread is held.
    */
-  refuse(thread: Pick<DiscordThreadLike, 'id' | 'name'>, error: unknown, harmonyChannelId: string): void {
-    const line = `Harmony refused Discord thread ${thread.id} (Harmony channel ${harmonyChannelId}): ${errorText(error)}`
+  refuse(thread: Pick<DiscordThreadLike, 'id' | 'name'>, error: unknown, harmonyChannelId: string): boolean {
+    const line = `Harmony answered 403 for Discord thread ${thread.id} (Harmony channel ${harmonyChannelId}): ${errorText(error)}`
     if (this.refusalOf(thread)) {
       this.deps.log.debug(line)
-      return
+      return true
+    }
+    if (!isChannelPermissionRefused(error)) {
+      const first = this.firstRefusals.get(thread.id)
+      if (first === undefined) this.firstRefusals.set(thread.id, error)
+      // A refused creation rejects with one error for every message that waited on it.
+      if (first === undefined || first === error) return false
     }
     this.refusals.set(thread.id, { name: thread.name, error, until: this.now() + REFUSAL_RETRY_MS })
-    if (this.refusalLogged.has(thread.id)) {
+    if (this.refusalLogged.get(thread.id) === line) {
       this.deps.log.debug(line)
-      return
+      return true
     }
-    this.refusalLogged.set(thread.id, true)
+    this.refusalLogged.set(thread.id, line)
     this.deps.log.warn(`${line}. Its messages stay on Discord; the bridge asks again in 10 minutes or when the thread is renamed.`)
+    return true
+  }
+
+  /** Harmony took a write in a Discord thread's Harmony thread. */
+  accepted(discordThreadId: string): void {
+    this.firstRefusals.delete(discordThreadId)
   }
 
   remember(discordThreadId: string, harmonyThreadId: string): void {
@@ -160,6 +178,11 @@ export class ThreadSync {
   /** Cached Discord thread of a Harmony thread, without a lookup. */
   knownDiscordThread(harmonyThreadId: string): string | undefined {
     return this.toDiscord.get(harmonyThreadId)
+  }
+
+  /** The running creation of a Discord thread's Harmony thread, settled when it fails too; undefined without one. */
+  creating(discordThreadId: string): Promise<unknown> | undefined {
+    return this.pending.get(`d:${discordThreadId}`)?.catch(() => null)
   }
 
   private once(key: string, run: () => Promise<string | null>): Promise<string | null> {
@@ -230,6 +253,7 @@ export class ThreadSync {
         created = await create(null)
       }
       this.refusals.delete(thread.id)
+      this.accepted(thread.id)
       this.remember(thread.id, created.id)
       this.deps.log.info(`Discord thread ${thread.id} → Harmony thread ${created.id}${starter ? ` on ${starter}` : ''}`)
       return created.id

@@ -371,10 +371,14 @@ export class ForumSync {
    * come back. `settled` once Discord answered the edit: Discord may send the event before that.
    */
   private readonly ownEdits = new BoundedMap<string, Array<{ edit: DiscordPostEdit; settled: boolean }>>(THREAD_STATE_CAP)
+  /** Per Discord post, its state as last seen on Discord or left by an edit of the bot. */
+  private readonly discordPosts = new BoundedMap<string, DiscordPostState>(THREAD_STATE_CAP)
   /** Harmony posts whose Discord post cannot open: thread id → refusalKey of the attempt. */
   private readonly refused = new BoundedMap<string, string>(THREAD_STATE_CAP)
   /** Harmony posts the bridge gave a Discord tag of its own (fallbackTag): thread id → Discord tag id. */
   private readonly fallbacks = new BoundedMap<string, string>(THREAD_STATE_CAP)
+  /** Harmony posts whose new Discord title Harmony's AutoMod refused: thread id → the title Harmony kept. */
+  private readonly keptTitles = new BoundedMap<string, string>(THREAD_STATE_CAP)
 
   constructor(private readonly deps: ForumSyncDeps) {}
 
@@ -441,6 +445,7 @@ export class ForumSync {
 
   noteHarmonyThread(thread: HarmonyThread) {
     this.posts.set(thread.id, stateOf(thread))
+    if (this.keptTitles.get(thread.id) !== thread.name) this.keptTitles.delete(thread.id)
   }
 
   private async postState(harmonyThreadId: string): Promise<PostState | null> {
@@ -673,12 +678,13 @@ export class ForumSync {
   }
 
   /** Edits a Discord post; Discord's THREAD_UPDATE for the edit is the bridge's own (takeOwnEdit). */
-  private async editPost(post: Pick<DiscordPostLike, 'id' | 'edit'>, edit: DiscordPostEdit): Promise<void> {
+  private async editPost(post: DiscordPostLike, edit: DiscordPostEdit): Promise<void> {
     const mark = { edit, settled: false }
     this.setMarks(post.id, [...(this.ownEdits.get(post.id) ?? []), mark])
     try {
       await post.edit(edit)
       mark.settled = true
+      this.discordPosts.set(post.id, discordPostState(post))
     } catch (error) {
       this.setMarks(post.id, (this.ownEdits.get(post.id) ?? []).filter(m => m !== mark))
       throw error
@@ -719,39 +725,11 @@ export class ForumSync {
   }
 
   /**
-   * Harmony's post in Discord's terms: the state before an update of a post discord.js held no copy
-   * of. Fields that differ from Harmony by design are taken as unchanged: the title of an opted-out
-   * owner or one Harmony shows as PLACEHOLDER_THREAD_NAME, the auto-archive duration, and the tags
-   * of a post Harmony holds untagged in a forum that requires one.
-   */
-  private harmonyView(
-    after: DiscordPostState,
-    current: PostState,
-    forum: HarmonyForum | null,
-    discord: DiscordForumLike | null,
-    keepName: boolean,
-  ): DiscordPostState {
-    let appliedTags = after.appliedTags
-    if (forum && discord) {
-      const mapped = toDiscordTags(current.applied_tags, forum, discord.availableTags, after.appliedTags)
-      if (mapped.length > 0 || !requiresTag(discord)) appliedTags = mapped
-    }
-    const bits = after.flags?.bitfield ?? 0
-    return {
-      ...after,
-      name: keepName || current.name === PLACEHOLDER_THREAD_NAME ? after.name : current.name,
-      archived: current.archived,
-      locked: current.locked,
-      appliedTags,
-      flags: postFlags(current.pinned ? bits | ChannelFlags.Pinned : bits & ~ChannelFlags.Pinned),
-    }
-  }
-
-  /**
    * A Discord post changed from `before` to `after`: Harmony's post takes the fields that changed
-   * and differ from it. `before` null: discord.js held no copy of the post (harmonyView). `discord`
-   * is the forum (tags, pin); null for a thread of a text channel paired with a Harmony forum.
-   * `keepName`: the title is not sent (its author opted out).
+   * and differ from it. `before` null: discord.js held no copy of the post, and discordPosts stands
+   * in; a post absent there only opens or closes. `discord` is the forum (tags, pin); null for a
+   * thread of a text channel paired with a Harmony forum. `keepName`: the title is not sent (its
+   * author opted out).
    */
   async onDiscordPostUpdate(
     before: DiscordPostState | null,
@@ -765,11 +743,15 @@ export class ForumSync {
     // The bridge's own edit comes back with Discord's state at that edit, which a later edit or a
     // Harmony change may have passed: none of the fields it set reach Harmony.
     const own = this.takeOwnEdit(after) ?? {}
+    const seen = this.discordPosts.get(after.id) ?? after
+    this.discordPosts.set(after.id, after)
     const forum = await this.harmonyForum(harmonyChannelId)
     if (!forum && !discord) return
     const current = await this.postState(harmonyThreadId)
     if (!current) return
-    before ??= this.harmonyView(after, current, forum, discord, !!opts.keepName)
+    // A field as last seen did not change on Discord: where Harmony's differs, the change is
+    // Harmony's. Open or closed is measured against Harmony.
+    before ??= { ...seen, archived: current.archived, autoArchiveDuration: after.autoArchiveDuration }
 
     const patch: HarmonyThreadPatch = {}
     const name = threadName(after.name)
@@ -803,6 +785,7 @@ export class ForumSync {
       if (sent.name === undefined || !isAutomodBlocked(error)) throw error
       // Harmony's AutoMod refuses the title alone; the rest of the same Discord edit goes.
       this.warnOnce(`title:${after.id}`, `Harmony AutoMod refused the Discord title of post ${after.id}; Harmony keeps its own`)
+      this.keptTitles.set(harmonyThreadId, current.name)
       sent = { ...patch }
       delete sent.name
       if (Object.keys(sent).length === 0) return
@@ -821,8 +804,8 @@ export class ForumSync {
    * tags where they differ from the state the bridge's edits left it in (viewOf). `discord` is the
    * forum; null for a Discord text channel's thread. `keepName`: the post's Discord owner opted
    * out; the Discord title changes only for a rename seen on Harmony. Harmony's
-   * PLACEHOLDER_THREAD_NAME never reaches Discord. `managesThreads`: the bot holds Manage Threads in
-   * the Discord forum.
+   * PLACEHOLDER_THREAD_NAME never reaches Discord, nor does a title of keptTitles. `managesThreads`:
+   * the bot holds Manage Threads in the Discord forum.
    */
   async onHarmonyThreadUpdate(
     thread: HarmonyThread,
@@ -832,11 +815,12 @@ export class ForumSync {
   ): Promise<void> {
     const seen = this.posts.get(thread.id)
     this.noteHarmonyThread(thread)
+    this.discordPosts.set(post.id, discordPostState(post))
     const forum = discord ? await this.harmonyForum(thread.channel_id) : null
     const view = this.viewOf(post)
     const others: DiscordPostEdit = {}
     const name = threadName(thread.name)
-    const renamed = !opts.keepName || (!!seen && seen.name !== thread.name)
+    const renamed = !this.keptTitles.has(thread.id) && (!opts.keepName || (!!seen && seen.name !== thread.name))
     if (thread.name && thread.name !== PLACEHOLDER_THREAD_NAME && renamed && name !== view.name) others.name = name
     if (!!thread.locked !== view.locked) others.locked = !!thread.locked
     let pinning = false

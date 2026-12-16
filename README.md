@@ -253,9 +253,11 @@ a post's last included, is removed on Discord; should Discord refuse a post
 of such a forum without a tag, the post gets the forum's first tag Harmony
 did not remove. A tag deleted on one side while the bridge is stopped
 comes back from the other side at its next start.
-Titles, locking, closing and pinning a post follow both ways, for posts
-closed long ago too; Discord closing an idle post on its own closes nothing
-on Harmony. A post Harmony titles "Thread" in place of its own (Harmony's
+Titles, locking, closing and pinning a post follow both ways. Of a post closed
+long ago, Discord's opening or closing always follows; a new title, lock, pin
+or tag follows when the bridge has seen the post since it started. Discord
+closing an idle post on its own closes nothing on Harmony.
+A post Harmony titles "Thread" in place of its own (Harmony's
 AutoMod blocked the title, or its starter opted out, was erased with
 `/bridge-privacy` or had left before a history import) keeps its title on
 Discord. A Discord forum paired with a

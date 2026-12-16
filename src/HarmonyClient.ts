@@ -96,6 +96,14 @@ export function isBotRefused(err: unknown): boolean {
   return err instanceof HarmonyHttpError && err.status === 403 && !err.code && !isThreadLocked(err)
 }
 
+/**
+ * The bot lacks a channel permission. Every other isBotRefused answer can be one request's: a
+ * gateway before 1.9.10 answers 403 when its access read fails, a proxy for one message's text.
+ */
+export function isChannelPermissionRefused(err: unknown): boolean {
+  return isBotRefused(err) && (err as HarmonyHttpError).message.startsWith('Missing permission in this channel: ')
+}
+
 export function isDiscordMessageTaken(err: unknown): boolean {
   return err instanceof HarmonyHttpError && err.status === 409 && err.code === 'DISCORD_MESSAGE_ID_TAKEN'
 }

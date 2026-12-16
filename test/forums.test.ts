@@ -347,6 +347,89 @@ describe('Discord forum posts → Harmony', () => {
     expect(h.sendMessage.mock.calls[0][1]).toEqual([{ type: 'text', text: 'It crashes' }])
   })
 
+  it('a Discord change of a post whose Harmony post is being created follows once it is there', async () => {
+    const { runtime, rt, client, forum, h } = await setup()
+    await harmonyUp(runtime)
+    const post = fakePost(client, forum, 'dp-3', { name: 'New post', appliedTags: ['dt-bug'], ownerId: 'du-1' })
+    const create = h.createThread.getMockImplementation()!
+    let finish!: (failed?: Error) => void
+    h.createThread.mockImplementation((...args) => new Promise((resolve, reject) => {
+      finish = failed => { if (failed) reject(failed); else resolve(create(...args)) }
+    }))
+    h.getThread.mockResolvedValue(thread({ id: 'ht-new-1', name: 'New post', applied_tags: ['ht-bug'], discord_thread_id: 'dp-3' }))
+    const change = async (over: Record<string, unknown>) => {
+      const before = postSnapshot(post)
+      await post.edit(over)
+      return rt.onDiscordThreadUpdate(before, post)
+    }
+
+    // A creation that fails leaves nothing to change.
+    let creating = rt.onDiscordThreadCreate(post)
+    await flush()
+    let changing = change({ locked: true })
+    await flush()
+    finish(new HarmonyHttpError('Bad gateway', 502))
+    await Promise.all([creating, changing])
+    expect(h.updateThread).not.toHaveBeenCalled()
+
+    creating = rt.onDiscordThreadCreate(post)
+    await flush()
+    changing = change({ locked: false, appliedTags: ['dt-question'] })
+    await flush()
+    const closing = change({ archived: true })
+    await flush()
+    expect(h.updateThread).not.toHaveBeenCalled()
+    finish()
+    await Promise.all([creating, changing, closing])
+    // Both bring the post as Discord holds it once the creation ends: closed.
+    expect(h.updateThread.mock.calls).toEqual([
+      ['ht-new-1', { applied_tags: ['ht-question'], archived: true }], ['ht-new-1', { archived: true }],
+    ])
+  })
+
+  it('quick Discord changes around the creation of a Harmony post end at the newest value on both sides', async () => {
+    // How many of the three changes come before the create request is built; the rest come while it runs.
+    for (const early of [3, 2, 1, 0]) {
+      const { runtime, rt, client, forum, h } = await setup()
+      await harmonyUp(runtime)
+      const post = fakePost(client, forum, 'dp-q', { name: 'First', appliedTags: ['dt-bug'], ownerId: 'du-1' })
+      let looked!: () => void
+      h.lookupThread.mockImplementationOnce(() => new Promise(resolve => { looked = () => resolve(null) }))
+      let harmony!: HarmonyThread
+      let stored!: () => void
+      h.createThread.mockImplementation((channelId, name, o) => new Promise(resolve => {
+        harmony = thread({ id: 'ht-q', channel_id: channelId, name, discord_thread_id: 'dp-q', applied_tags: o?.appliedTags ?? [] })
+        stored = () => resolve(structuredClone(harmony))
+      }))
+      h.getThread.mockImplementation(async () => structuredClone(harmony))
+      h.updateThread.mockImplementation(async (_id, patch) => {
+        harmony = { ...harmony, ...patch }
+        return structuredClone(harmony)
+      })
+
+      const running = [rt.onDiscordThreadCreate(post)]
+      await flush()
+      const changes = [{ name: 'Second' }, { name: 'Third' }, { appliedTags: ['dt-question'] }]
+      const change = async (over: Record<string, unknown>) => {
+        const before = postSnapshot(post)
+        Object.assign(post, over)
+        running.push(rt.onDiscordThreadUpdate(before, post))
+        await flush()
+      }
+      for (const over of changes.slice(0, early)) await change(over)
+      looked()
+      await flush()
+      for (const over of changes.slice(early)) await change(over)
+      stored()
+      await Promise.all(running)
+      runtime.harmony.emit('threadUpdate', structuredClone(harmony))
+      await flush()
+
+      expect([harmony.name, harmony.applied_tags]).toEqual(['Third', ['ht-question']])
+      expect([post.name, post.appliedTags]).toEqual(['Third', ['dt-question']])
+    }
+  })
+
   it('a Discord forum paired with a Harmony text channel still bridges posts, as threads without tags', async () => {
     const { runtime, rt, client, forum, h } = await setup({ h2IsForum: false })
     await harmonyUp(runtime)
@@ -684,6 +767,46 @@ describe('post state', () => {
     expect(error).not.toHaveBeenCalled()
   })
 
+  it("the title Harmony kept over a Discord one its AutoMod refused stays off Discord until Harmony's changes", async () => {
+    for (const together of [true, false]) {
+      const { runtime, rt, post, h } = await paired()
+      let harmony = thread({ id: 'ht-5', name: 'Paired', applied_tags: ['ht-bug'], discord_thread_id: 'dp-5' })
+      h.updateThread.mockImplementation(async (_id, patch) => {
+        if (patch.name?.includes('blocked')) throw new HarmonyHttpError("Blocked by the server's AutoMod", 403, 'AUTOMOD_BLOCKED')
+        harmony = { ...harmony, ...patch }
+        return structuredClone(harmony)
+      })
+      const harmonyUpdate = async (over: Partial<HarmonyThread> = {}) => {
+        harmony = { ...harmony, ...over }
+        runtime.harmony.emit('threadUpdate', structuredClone(harmony))
+        await flush()
+      }
+      const discordChange = async (over: Record<string, unknown>) => {
+        const before = postSnapshot(post)
+        Object.assign(post, over)
+        await rt.onDiscordThreadUpdate(before, post)
+      }
+
+      // Renamed and locked in one Discord edit, or locked on Harmony later.
+      await discordChange({ name: 'blocked words', ...(together ? { locked: true } : {}) })
+      await harmonyUpdate({ locked: true })
+      expect([post.name, post.locked]).toEqual(['blocked words', true])
+      await harmonyUpdate({ locked: false })
+      expect([post.name, post.locked]).toEqual(['blocked words', false])
+
+      // A Discord title Harmony takes, and then a rename on Harmony back to the title it had kept.
+      await discordChange({ name: 'Crash on start' })
+      expect(harmony.name).toBe('Crash on start')
+      await harmonyUpdate({ name: 'Paired' })
+      expect(post.name).toBe('Paired')
+
+      // Renamed on Harmony after a refusal, the post takes that title.
+      await discordChange({ name: 'more blocked words' })
+      await harmonyUpdate({ name: 'Solved: crash' })
+      expect(post.name).toBe('Solved: crash')
+    }
+  })
+
   it("a Discord post's new auto-archive duration reaches Harmony once", async () => {
     const { rt, post, h } = await paired()
     post.autoArchiveDuration = 1440
@@ -820,14 +943,85 @@ describe('a Discord post discord.js holds no copy of', () => {
     expect(h.updateThread.mock.calls).toEqual([['ht-u', { archived: false }]])
   })
 
-  it('a lock, rename and retag in the same Discord edit follow with it', async () => {
-    const { raw, h } = await uncached()
+  it('a Discord close reaches Harmony', async () => {
+    const { raw, h } = await uncached({ harmony: { archived: false } })
 
-    raw({ archived: false, locked: true, name: 'Crash on start', tags: ['dt-question'] })
+    raw({ archived: true })
     await flush()
-    expect(h.updateThread.mock.calls).toEqual([
-      ['ht-u', { name: 'Crash on start', locked: true, archived: false, applied_tags: ['ht-question'] }],
-    ])
+    expect(h.updateThread.mock.calls).toEqual([['ht-u', { archived: true }]])
+  })
+
+  it('a lock, rename and retag in the same Discord edit follow with it when the bridge saw the post before', async () => {
+    // discord.js swept the post since it closed, or since the bridge fetched it for a Harmony change.
+    for (const seen of ['closing', 'fetched']) {
+      const { runtime, rt, client, post, raw, h } = await uncached()
+      if (seen === 'closing') await rt.onDiscordThreadUpdate({ ...postSnapshot(post), archived: false }, post)
+      else {
+        client.channels.cache.set('dp-u', post)
+        runtime.harmony.emit('threadUpdate', await h.getThread('ht-u'))
+        await flush()
+        client.channels.cache.delete('dp-u')
+      }
+      expect(post.edit).not.toHaveBeenCalled()
+      expect(h.updateThread).not.toHaveBeenCalled()
+
+      raw({ archived: false, locked: true, name: 'Crash on start', tags: ['dt-question'] })
+      await flush()
+      expect(h.updateThread.mock.calls).toEqual([
+        ['ht-u', { name: 'Crash on start', locked: true, archived: false, applied_tags: ['ht-question'] }],
+      ])
+    }
+  })
+
+  it('what Harmony moderators changed on Harmony alone stays when Discord reopens the post', async () => {
+    const harmony = { name: 'Solved: paired', locked: true, pinned: true, applied_tags: ['ht-bug', 'ht-idea'] }
+    for (const seenBefore of [false, true]) {
+      const { rt, post, raw, h } = await uncached({ harmony })
+      if (seenBefore) await rt.onDiscordThreadUpdate({ ...postSnapshot(post), archived: false }, post)
+
+      raw({ archived: false })
+      await flush()
+      expect(h.updateThread.mock.calls).toEqual([['ht-u', { archived: false }]])
+    }
+  })
+
+  it('a Harmony lock Discord refused the bot stays when a Discord member replies to the old post', async () => {
+    const { runtime, client, post, raw, h } = await uncached()
+    client.channels.cache.set('dp-u', post)
+    post.edit = vi.fn(async () => { throw discordError(50013, 'Missing Permissions', 403) })
+    runtime.harmony.emit('threadUpdate', thread({
+      id: 'ht-u', name: 'Paired', archived: true, locked: true, applied_tags: ['ht-bug'], discord_thread_id: 'dp-u',
+    }))
+    await flush()
+    expect(post.edit).toHaveBeenCalledTimes(1)
+    client.channels.cache.delete('dp-u')
+
+    raw({ archived: false })
+    await flush()
+    expect(h.updateThread.mock.calls).toEqual([['ht-u', { archived: false }]])
+  })
+
+  it('a Discord unlock of a post the bridge locked reaches Harmony', async () => {
+    for (const echoes of [true, false]) {
+      const { runtime, client, post, raw, h } = await uncached()
+      client.channels.cache.set('dp-u', post)
+      runtime.harmony.emit('threadUpdate', thread({
+        id: 'ht-u', name: 'Paired', archived: true, locked: true, applied_tags: ['ht-bug'], discord_thread_id: 'dp-u',
+      }))
+      await flush()
+      expect([post.archived, post.locked]).toEqual([true, true])
+      client.channels.cache.delete('dp-u')
+      if (echoes) {
+        raw({ archived: false, locked: true })
+        raw({ archived: true, locked: true })
+        await flush()
+      }
+      expect(h.updateThread).not.toHaveBeenCalled()
+
+      raw({ archived: false, locked: false })
+      await flush()
+      expect(h.updateThread.mock.calls).toEqual([['ht-u', { locked: false, archived: false }]])
+    }
   })
 
   it("Harmony's placeholder title and a required-tag forum's own tag are not taken as changes", async () => {

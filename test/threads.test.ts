@@ -521,6 +521,90 @@ describe('a Discord thread Harmony refuses the bridge\'s bot (403, a channel per
   })
 })
 
+describe('a 403 of Harmony that names no channel permission', () => {
+  const unread = () => new HarmonyHttpError('Missing permission: send_messages', 403)
+
+  /** A paired thread whose messages Harmony answers as `answers` says, in order; then it takes them. */
+  async function relay(answers: Array<Error | null>) {
+    const ctx = await setup()
+    const t = fakeThread(ctx.client, ctx.channel, 'dt-busy', { name: 'Busy' })
+    ctx.rt.threads.remember('dt-busy', 'ht-busy')
+    ctx.h.sendMessage.mockImplementation(async () => {
+      const answer = answers.shift()
+      if (answer) throw answer
+      return { id: 'hm-ok' }
+    })
+    const warn = vi.spyOn(ctx.rt.log, 'warn')
+    const error = vi.spyOn(ctx.rt.log, 'error')
+    let n = 0
+    /** Relays one message; whether it was sent to Harmony. */
+    const send = async () => {
+      const before = ctx.h.sendMessage.mock.calls.length
+      await ctx.rt.onDiscordMessage(discordMessage({ id: `dm-q${++n}`, channelId: 'dt-busy', channel: t, content: `reply ${n}` }))
+      return ctx.h.sendMessage.mock.calls.length > before
+    }
+    const lines = (spy: typeof warn) => spy.mock.calls.map(c => String(c[0]))
+    return { ...ctx, send, warnings: () => lines(warn).filter(l => l.includes('dt-busy')), errors: () => lines(error) }
+  }
+
+  it('costs its own message alone: the next one is sent', async () => {
+    const { runtime, rt, send, warnings, errors } = await relay([unread()])
+    expect([await send(), await send(), await send()]).toEqual([true, true, true])
+    expect(rt.discordToHarmonyMessages.get('dm-q1')).toBeUndefined()
+    expect(rt.discordToHarmonyMessages.get('dm-q2')).toBe('hm-ok')
+    expect(warnings()).toEqual([])
+    expect(errors()).toEqual(['Failed to bridge Discord → Harmony (dm-q1): Missing permission: send_messages'])
+    await runtime.stop()
+  })
+
+  it('a second in a row holds the thread for 10 minutes; the warning names the answer', async () => {
+    const noReplies = new HarmonyHttpError('Missing permission in this channel: send_messages_in_threads', 403)
+    const { runtime, send, warnings } = await relay([unread(), unread(), noReplies])
+    expect([await send(), await send(), await send()]).toEqual([true, true, false])
+    expect(warnings()).toHaveLength(1)
+    expect(warnings()[0]).toContain('Harmony answered 403')
+    expect(warnings()[0]).toContain('Missing permission: send_messages')
+
+    // Ten minutes on, Harmony names a channel permission: the thread is held at once, logged again.
+    await vi.advanceTimersByTimeAsync(10 * 60_000)
+    expect([await send(), await send()]).toEqual([true, false])
+    expect(warnings()).toHaveLength(2)
+    expect(warnings()[1]).toContain('Missing permission in this channel: send_messages_in_threads')
+    await runtime.stop()
+  })
+
+  it('a message Harmony takes in between starts the count again', async () => {
+    const { runtime, send, warnings } = await relay([unread(), null, unread(), null])
+    expect([await send(), await send(), await send(), await send()]).toEqual([true, true, true, true])
+    expect(warnings()).toEqual([])
+    await runtime.stop()
+  })
+
+  it('a 503 never holds the thread', async () => {
+    const down = () => new HarmonyHttpError('Channel access unavailable', 503)
+    const { runtime, send, warnings } = await relay([down(), down(), down()])
+    expect([await send(), await send(), await send(), await send()]).toEqual([true, true, true, true])
+    expect(warnings()).toEqual([])
+    await runtime.stop()
+  })
+
+  it('a refused creation is one refusal, whoever waited on it: the next message opens the thread', async () => {
+    const { rt, runtime, client, channel, h } = await setup()
+    const t = fakeThread(client, channel, 'dt-late', { name: 'Late', ownerId: 'du-1' })
+    h.createThread.mockRejectedValueOnce(new HarmonyHttpError('Channel not visible to this bot', 403))
+    const message = (i: number) => discordMessage({ id: `dm-w${i}`, channelId: 'dt-late', channel: t, content: `reply ${i}` })
+
+    await Promise.all([rt.onDiscordThreadCreate(t), rt.onDiscordMessage(message(1)), rt.onDiscordMessage(message(2))])
+    expect(h.createThread).toHaveBeenCalledTimes(1)
+    expect(h.sendMessage).not.toHaveBeenCalled()
+
+    await rt.onDiscordMessage(message(3))
+    expect(h.createThread).toHaveBeenCalledTimes(2)
+    expect(h.sendMessage).toHaveBeenCalledTimes(1)
+    await runtime.stop()
+  })
+})
+
 describe('a Harmony thread a moderator locked', () => {
   it('each Discord message in it is refused once by Harmony: no retry, one warning per thread, no error lines', async () => {
     const { rt, runtime, client, channel, h, fetchImpl } = await setup()

@@ -26,7 +26,7 @@ import {
   type ForumChannel,
   ChannelFlags,
 } from 'discord.js'
-import { CAPABILITY, HarmonyClient, HarmonyHttpError, isAuthorOptedOut, isAutomodBlocked, isDiscordMessageTaken, isForumPostRequired, isReplyOutOfScope, isThreadLocked } from '../HarmonyClient.js'
+import { CAPABILITY, HarmonyClient, HarmonyHttpError, isAuthorOptedOut, isAutomodBlocked, isBotRefused, isDiscordMessageTaken, isForumPostRequired, isReplyOutOfScope, isThreadLocked } from '../HarmonyClient.js'
 import type { HarmonyForum, HarmonyThread } from '../HarmonyClient.js'
 import {
   MessageTranslator,
@@ -42,11 +42,16 @@ import { PermissionSyncStore } from '../PermissionSyncStore.js'
 import { BoundedMap } from '../utils/BoundedMap.js'
 import { ThreadSync, isPrivateThread, threadName, type ThreadAnchor, type ThreadAuthor } from './threadSync.js'
 import {
+  DISCORD_TAG_REQUIRED,
   ForumSync,
+  discordPostFromRaw,
+  discordPostState,
   isDiscordForum,
   type DiscordForumLike,
   type DiscordForumTagLike,
   type DiscordPostLike,
+  type DiscordPostState,
+  type RawThread,
   type TagSides,
 } from './forumSync.js'
 import {
@@ -240,8 +245,6 @@ const DISCORD_UNKNOWN_USER = 10013
 const DISCORD_UNKNOWN_EMOJI = 10014
 const DISCORD_MISSING_PERMISSIONS = 50013
 const DISCORD_ENTITY_TOO_LARGE = 40005
-/** A post of a forum with REQUIRE_TAG opened without a tag. */
-const DISCORD_TAG_REQUIRED = 40067
 /** Discord MessageReferenceType.Forward. */
 const REFERENCE_FORWARD = 1
 
@@ -309,6 +312,11 @@ interface NewPost {
 /** ForumSync.serialize key of the posts the bridge opens in a Discord forum. */
 function forumPostKey(discordForumId: string): string {
   return `post:${discordForumId}`
+}
+
+/** ForumSync.serialize key of the changes of a Harmony thread that its Discord post follows. */
+function threadChangeKey(harmonyThreadId: string): string {
+  return `thread:${harmonyThreadId}`
 }
 
 function isRateLimitError(err: unknown): boolean {
@@ -726,6 +734,10 @@ export class BridgeRuntime {
     })
     events.on(Events.ThreadUpdate, (before: AnyThreadChannel, after: AnyThreadChannel) => {
       if (current()) void this.onDiscordThreadUpdate(before, after)
+    })
+    // discord.js emits Raw before it applies the packet, so the cache still shows what it held.
+    events.on(Events.Raw, (packet: { t?: string | null; d?: unknown }) => {
+      if (current() && packet?.t === 'THREAD_UPDATE') this.onDiscordRawThreadUpdate(packet.d as RawThread)
     })
     events.on(Events.ChannelUpdate, (before: unknown, after: unknown) => {
       if (current() && isDiscordForum(after as { type?: number })) {
@@ -2328,6 +2340,10 @@ export class BridgeRuntime {
     } catch (error) {
       // A title AutoMod refused is no failure of the bridge; the thread's messages count as blocked.
       if (isAutomodBlocked(error)) return
+      if (isBotRefused(error)) {
+        this.threads.refuse(thread, error, harmonyChannelId)
+        return
+      }
       if (!this.noteDrop('Discord thread → Harmony', error)) {
         this.log.error(`Failed to bridge Discord thread ${thread.id}: ${errorText(error)}`)
       }
@@ -2417,6 +2433,7 @@ export class BridgeRuntime {
       return
     }
 
+    const thread = msg.channel?.isThread?.() ? msg.channel : null
     const held: { deleted?: DiscordMessage | PartialMessage; edited?: DiscordMessage | PartialMessage } = {}
     this.relaysInFlight.set(msg.id, held)
     let relayed = false
@@ -2446,7 +2463,6 @@ export class BridgeRuntime {
         discord_message_id: msg.id,
       }
 
-      const thread = msg.channel?.isThread?.() ? msg.channel : null
       // A Harmony forum takes messages in its posts only.
       if (!thread && (this.harmonyPostOnly.has(harmonyChannelId) || await this.forums.harmonyForum(harmonyChannelId))) {
         this.log.debug(`Discord message ${msg.id}: Harmony channel ${harmonyChannelId} is a forum; only messages in threads are bridged`)
@@ -2489,6 +2505,10 @@ export class BridgeRuntime {
       }
       if (isThreadLocked(error)) {
         this.noteLockedThread(msg)
+        return
+      }
+      if (thread && isBotRefused(error)) {
+        this.threads.refuse(thread, error, harmonyChannelId)
         return
       }
       if (isForumPostRequired(error)) {
@@ -2890,9 +2910,7 @@ export class BridgeRuntime {
       return
     }
     this.forums.noteHarmonyThread(thread)
-    const me = forum.client.user
-    const managesThreads = !!me && !!forum.permissionsFor(me)?.has(PermissionFlagsBits.ManageThreads)
-    const appliedTags = await this.forums.discordTagsForPost(thread, forum as unknown as DiscordForumLike, managesThreads)
+    const appliedTags = await this.forums.discordTagsForPost(thread, forum as unknown as DiscordForumLike, this.managesThreads(forum))
     if (this.forums.postRefused(thread, appliedTags)) {
       this.log.debug(`Harmony thread ${thread.id}: Discord forum ${forum.id} refused its post; message ${msg.id} not bridged`)
       return
@@ -2929,13 +2947,44 @@ export class BridgeRuntime {
     this.threads.remember(discordPostId, post.harmonyThreadId)
     if (standing) this.log.info(`Harmony thread ${post.harmonyThreadId} → Discord post ${discordPostId}`)
     else this.log.warn(`Harmony thread ${post.harmonyThreadId} → Discord post ${discordPostId}: Harmony did not store the pair; after a restart its next message opens another post`)
-    const now = await this.harmony.getThread(post.harmonyThreadId).catch(() => null) ?? post.thread
-    const made = await forum.threads.fetch(discordPostId).catch(() => null)
-    if (made) await this.forums.onHarmonyThreadUpdate(now, made as unknown as DiscordPostLike, forum as unknown as DiscordForumLike)
+    await this.forums.serialize(threadChangeKey(post.harmonyThreadId), async () => {
+      const now = await this.harmony.getThread(post.harmonyThreadId).catch(() => null) ?? post.thread
+      const made = await forum.threads.fetch(discordPostId).catch(() => null)
+      if (made) {
+        await this.forums.onHarmonyThreadUpdate(now, made as unknown as DiscordPostLike, forum as unknown as DiscordForumLike, {
+          managesThreads: this.managesThreads(forum),
+        })
+      }
+    })
   }
 
-  /** A Discord post's title, lock, close, pin or tags changed: its Harmony post follows. */
-  private async onDiscordThreadUpdate(before: AnyThreadChannel, after: AnyThreadChannel) {
+  /** Whether the bot holds Manage Threads in a Discord channel. */
+  private managesThreads(channel: TextChannel): boolean {
+    const me = channel.client?.user
+    return !!me && !!channel.permissionsFor?.(me)?.has(PermissionFlagsBits.ManageThreads)
+  }
+
+  /**
+   * A THREAD_UPDATE of a thread discord.js holds no copy of (closed before the bridge started, or
+   * swept from its cache 4 h after its close): discord.js caches it and emits no ThreadUpdate. Its
+   * Harmony post follows as for a cached one, measured against Harmony's state of the post.
+   */
+  private onDiscordRawThreadUpdate(raw: RawThread) {
+    const client = this.discord
+    if (!client || typeof raw?.id !== 'string' || client.channels.cache.has(raw.id)) return
+    const parent = raw.parent_id ? client.channels.cache.get(raw.parent_id) ?? null : null
+    const thread = { id: raw.id, type: raw.type, guildId: raw.guild_id, parentId: raw.parent_id ?? null, parent, ownerId: raw.owner_id ?? null }
+    void this.onDiscordThreadUpdate(null, thread as unknown as AnyThreadChannel, discordPostFromRaw(raw))
+  }
+
+  /**
+   * A Discord post's title, lock, close, pin or tags changed: its Harmony post follows. `before`
+   * null: discord.js held no copy of the post, and `state` is the update's.
+   */
+  private async onDiscordThreadUpdate(before: AnyThreadChannel | null, after: AnyThreadChannel, state?: DiscordPostState) {
+    // discord.js changes `after` in place as later events arrive.
+    const now = state ?? discordPostState(after as unknown as DiscordPostState)
+    const then = before ? discordPostState(before as unknown as DiscordPostState) : null
     if (!this.harmony.hasCapability(CAPABILITY.forums)) return
     if (!after.parentId || isPrivateThread(after)) return
     const harmonyChannelId = this.dir.getHarmonyChannel(after.parentId)
@@ -2950,8 +2999,8 @@ export class BridgeRuntime {
       if (!harmonyThreadId) return
       this.threads.remember(after.id, harmonyThreadId)
       await this.forums.onDiscordPostUpdate(
-        before as unknown as DiscordPostLike,
-        after as unknown as DiscordPostLike,
+        then,
+        now,
         harmonyThreadId,
         harmonyChannelId,
         forum,
@@ -2983,9 +3032,16 @@ export class BridgeRuntime {
     await this.ensureForumPair(after, harmonyChannelId)
   }
 
-  /** Harmony's thread changed (THREAD_UPDATE): its Discord post or thread follows. */
-  private async onHarmonyThreadUpdate(thread: HarmonyThread) {
-    if (!thread?.id || !thread.channel_id) return
+  /**
+   * Harmony's thread changed (THREAD_UPDATE): its Discord post or thread follows, each change of a
+   * thread after the one before it settled.
+   */
+  private onHarmonyThreadUpdate(thread: HarmonyThread): Promise<void> {
+    if (!thread?.id || !thread.channel_id) return Promise.resolve()
+    return this.forums.serialize(threadChangeKey(thread.id), () => this.mirrorHarmonyThread(thread))
+  }
+
+  private async mirrorHarmonyThread(thread: HarmonyThread) {
     const discordChannelId = this.dir.getDiscordChannel(thread.channel_id)
     if (!discordChannelId || !this.dir.shouldBridgeFromHarmony(thread.channel_id)) {
       this.forums.noteHarmonyThread(thread)
@@ -3011,6 +3067,7 @@ export class BridgeRuntime {
       }
       await this.forums.onHarmonyThreadUpdate(thread, post as unknown as DiscordPostLike, forum, {
         keepName: !!post.ownerId && this.optOuts.has(post.ownerId),
+        managesThreads: !!forum && this.managesThreads(channel),
       })
     } catch (error) {
       if (!this.noteDrop('Harmony thread → Discord', error)) {

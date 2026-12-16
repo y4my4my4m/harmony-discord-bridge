@@ -57,6 +57,8 @@ export const ROUTED_EVENTS: Readonly<Record<string, GuildOf>> = {
   [Events.ChannelUpdate]: (_c, _old, ch) => ch.guildId,
   [Events.ThreadCreate]: (_c, thread) => thread.guildId,
   [Events.ThreadUpdate]: (_c, _old, thread) => thread.guildId,
+  // Of the raw gateway packets, THREAD_UPDATE alone: for a thread discord.js has not cached it emits nothing else.
+  [Events.Raw]: (_c, packet) => (packet?.t === 'THREAD_UPDATE' ? packet.d?.guild_id : null),
 }
 
 export const INSTANCE_DISCORD_TOKEN_HINT =

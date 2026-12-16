@@ -1,5 +1,5 @@
 import { ChannelType, type AnyThreadChannel, type TextChannel } from 'discord.js'
-import { HarmonyHttpError, isAutomodBlocked, type HarmonyClient } from '../HarmonyClient.js'
+import { HarmonyHttpError, isAutomodBlocked, isBotRefused, type HarmonyClient } from '../HarmonyClient.js'
 import { BoundedMap } from '../utils/BoundedMap.js'
 import { errorText } from '../log.js'
 
@@ -7,6 +7,13 @@ import { errorText } from '../log.js'
 const THREAD_PAIR_CAP = 10_000
 /** Discord thread names: 1 to 100 characters. */
 const THREAD_NAME_MAX = 100
+/** A Discord thread Harmony refused the bridge's bot is asked for again after this long. */
+const REFUSAL_RETRY_MS = 10 * 60_000
+/**
+ * Harmony's title for a thread whose own it does not show: AutoMod blocked it, its starter was
+ * erased, left before a history import, or opted out.
+ */
+export const PLACEHOLDER_THREAD_NAME = 'Thread'
 
 /** The Harmony author a Discord thread is posted as. */
 export interface ThreadAuthor {
@@ -80,11 +87,12 @@ export interface ThreadSyncDeps {
   /** Settles once posts the bridge is creating in the Discord forum `forumId` are paired. */
   forumPostsSettled?(forumId: string): Promise<void>
   log: { info(msg: string): void; warn(msg: string): void; debug(msg: string): void }
+  now?: () => number
 }
 
 export function threadName(name: string | null | undefined): string {
   const trimmed = (name ?? '').trim()
-  return (trimmed || 'Thread').slice(0, THREAD_NAME_MAX)
+  return (trimmed || PLACEHOLDER_THREAD_NAME).slice(0, THREAD_NAME_MAX)
 }
 
 /**
@@ -98,10 +106,46 @@ export class ThreadSync {
   private readonly toHarmony = new BoundedMap<string, string>(THREAD_PAIR_CAP)
   private readonly toDiscord = new BoundedMap<string, string>(THREAD_PAIR_CAP)
   private readonly pending = new Map<string, Promise<string | null>>()
-  /** Discord threads whose title Harmony's AutoMod refused: id → the name refused, and the refusal. */
-  private readonly titleBlocked = new BoundedMap<string, { name: string; error: unknown }>(THREAD_PAIR_CAP)
+  /**
+   * Discord threads Harmony refused (403): id → the thread name refused, the refusal, and when it
+   * lapses. A title AutoMod blocked holds until the thread is renamed; a refusal of the bridge's
+   * bot also lapses after REFUSAL_RETRY_MS.
+   */
+  private readonly refusals = new BoundedMap<string, { name: string; error: unknown; until: number }>(THREAD_PAIR_CAP)
+  /** Discord threads whose refusal of the bridge's bot was logged. */
+  private readonly refusalLogged = new BoundedMap<string, true>(THREAD_PAIR_CAP)
 
   constructor(private readonly deps: ThreadSyncDeps) {}
+
+  private now(): number {
+    return this.deps.now?.() ?? Date.now()
+  }
+
+  /** The refusal holding for `thread`, or undefined. */
+  private refusalOf(thread: Pick<DiscordThreadLike, 'id' | 'name'>): { error: unknown } | undefined {
+    const held = this.refusals.get(thread.id)
+    return held && held.name === thread.name && held.until > this.now() ? held : undefined
+  }
+
+  /**
+   * Harmony refused the bridge's bot a write in `thread` (isBotRefused): nothing of the thread is
+   * asked for until it is renamed, REFUSAL_RETRY_MS pass, or the bridge restarts. Logged once per
+   * thread, with the permission Harmony names.
+   */
+  refuse(thread: Pick<DiscordThreadLike, 'id' | 'name'>, error: unknown, harmonyChannelId: string): void {
+    const line = `Harmony refused Discord thread ${thread.id} (Harmony channel ${harmonyChannelId}): ${errorText(error)}`
+    if (this.refusalOf(thread)) {
+      this.deps.log.debug(line)
+      return
+    }
+    this.refusals.set(thread.id, { name: thread.name, error, until: this.now() + REFUSAL_RETRY_MS })
+    if (this.refusalLogged.has(thread.id)) {
+      this.deps.log.debug(line)
+      return
+    }
+    this.refusalLogged.set(thread.id, true)
+    this.deps.log.warn(`${line}. Its messages stay on Discord; the bridge asks again in 10 minutes or when the thread is renamed.`)
+  }
 
   remember(discordThreadId: string, harmonyThreadId: string): void {
     this.toHarmony.set(discordThreadId, harmonyThreadId)
@@ -129,11 +173,10 @@ export class ThreadSync {
   /** The Harmony thread for a Discord thread whose parent is paired with `harmonyChannelId`. */
   async harmonyThreadFor(thread: DiscordThreadLike, harmonyChannelId: string): Promise<string | null> {
     if (isPrivateThread(thread)) return null
+    const refused = this.refusalOf(thread)
+    if (refused) throw refused.error
     const cached = this.toHarmony.get(thread.id)
     if (cached) return cached
-    // A refused title is not asked again until the Discord thread is renamed.
-    const blocked = this.titleBlocked.get(thread.id)
-    if (blocked?.name === thread.name) throw blocked.error
     return this.once(`d:${thread.id}`, async () => {
       const post = isForumPost(thread)
       // A post the bridge is creating for a Harmony thread is paired once its creation settles.
@@ -166,8 +209,10 @@ export class ThreadSync {
           ...(thread.autoArchiveDuration ? { autoArchiveDuration: thread.autoArchiveDuration } : {}),
         }).catch(error => {
           if (isAutomodBlocked(error)) {
-            this.titleBlocked.set(thread.id, { name: thread.name, error })
+            this.refusals.set(thread.id, { name: thread.name, error, until: Infinity })
             this.deps.log.warn(`Harmony AutoMod refused the title of Discord thread ${thread.id}; its messages stay on Discord until it is renamed`)
+          } else if (isBotRefused(error)) {
+            this.refuse(thread, error, harmonyChannelId)
           }
           throw error
         })
@@ -184,7 +229,7 @@ export class ThreadSync {
         starter = null
         created = await create(null)
       }
-      this.titleBlocked.delete(thread.id)
+      this.refusals.delete(thread.id)
       this.remember(thread.id, created.id)
       this.deps.log.info(`Discord thread ${thread.id} → Harmony thread ${created.id}${starter ? ` on ${starter}` : ''}`)
       return created.id

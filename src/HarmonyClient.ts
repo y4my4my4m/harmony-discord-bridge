@@ -86,6 +86,16 @@ export function isThreadLocked(err: unknown): boolean {
   return err instanceof HarmonyHttpError && err.status === 403 && err.message === 'Thread is locked'
 }
 
+/**
+ * A write Harmony refuses the bridge's bot in a channel (403 without `code`: "Missing permission
+ * in this channel: <name>", "Missing permission: <flag>", "Channel not visible to this bot", "The
+ * channel is not bridged by this bot"). Refusals with a `code` (AutoMod, opt-out, timeout) and a
+ * locked thread are judged per message.
+ */
+export function isBotRefused(err: unknown): boolean {
+  return err instanceof HarmonyHttpError && err.status === 403 && !err.code && !isThreadLocked(err)
+}
+
 export function isDiscordMessageTaken(err: unknown): boolean {
   return err instanceof HarmonyHttpError && err.status === 409 && err.code === 'DISCORD_MESSAGE_ID_TAKEN'
 }

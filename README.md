@@ -248,10 +248,17 @@ same names, and a tag both forums have takes Harmony's moderated setting
 a tag, a post started on Harmony without a tag of a Discord name opens with
 the forum's first tag anyone may apply (with Manage Threads, its first tag);
 when there is none, the post stays on Harmony until its tags change and the
-bridge logs it once. A tag deleted on one side while the bridge is stopped
+bridge logs it once. That tag stays on Discord only. A tag removed on Harmony,
+a post's last included, is removed on Discord; should Discord refuse a post
+of such a forum without a tag, the post gets the forum's first tag Harmony
+did not remove. A tag deleted on one side while the bridge is stopped
 comes back from the other side at its next start.
-Locking, closing and pinning a post follow both ways; Discord closing an idle
-post on its own closes nothing on Harmony. A Discord forum paired with a
+Titles, locking, closing and pinning a post follow both ways, for posts
+closed long ago too; Discord closing an idle post on its own closes nothing
+on Harmony. A post Harmony titles "Thread" in place of its own (Harmony's
+AutoMod blocked the title, or its starter opted out, was erased with
+`/bridge-privacy` or had left before a history import) keeps its title on
+Discord. A Discord forum paired with a
 Harmony text channel, or with a Harmony before 1.9.10, carries posts as
 threads without tags; a Harmony forum paired with a Discord text channel
 carries posts as threads, and messages outside a thread stay where they were
@@ -260,6 +267,18 @@ posts, and Manage Channels to change the forum's tag list; without them those
 changes stay on their side and the bridge logs it once. History import brings
 a paired forum's existing posts too, under the same instance setting (see
 below).
+
+**Harmony permissions.** Bots hold no roles on Harmony: @everyone's
+permissions in a paired channel are the bridge bot's there. The bot needs to
+see the channel (a channel hidden from @everyone needs the bot's **Channel
+access** to include it) and to send messages in it, which covers the threads
+and posts it carries and their replies. Locking, closing, pinning and tagging
+a post from Discord also take Manage Threads in the channel, and changing a
+forum's tag list Manage Channels; a bot installed with Manage Channels holds
+both unless @everyone's override on the channel denies them. A Discord thread
+Harmony refuses for a missing permission is logged once, naming the
+permission; its messages stay on Discord, and the bridge asks again after 10
+minutes, when the thread is renamed, or when it restarts.
 
 **Moderation.** Deleting a Discord message removes its copy on Harmony,
 including bulk deletes ("purge"). Deleting a Discord person's message on
@@ -273,9 +292,9 @@ seconds in a channel and 30 per minute across channels to Harmony; the same
 text sent again within 30 seconds is dropped. Dropped messages are counted in
 the log, without their contents. Harmony's AutoMod also applies its flood and
 duplicate rules to each Discord person; a message it blocks is not retried
-and is counted in the log the same way. A Discord thread whose title it
-blocks is asked for once: its messages stay on Discord, counted the same way,
-until the thread is renamed.
+and is counted in the log the same way. A Discord thread or post whose
+title it blocks opens on Harmony titled "Thread" and its messages cross,
+each judged on its own; the title stays as written on Discord.
 
 ## Discord commands
 

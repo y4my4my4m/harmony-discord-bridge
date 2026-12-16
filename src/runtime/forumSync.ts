@@ -1,5 +1,5 @@
 import { ChannelFlags, ChannelType, ForumLayoutType, SortOrderType } from 'discord.js'
-import { autoArchiveDuration } from '../HarmonyClient.js'
+import { autoArchiveDuration, isAutomodBlocked } from '../HarmonyClient.js'
 import type {
   HarmonyClient,
   HarmonyForum,
@@ -10,7 +10,7 @@ import type {
 } from '../HarmonyClient.js'
 import { BoundedMap } from '../utils/BoundedMap.js'
 import { errorText } from '../log.js'
-import { threadName } from './threadSync.js'
+import { PLACEHOLDER_THREAD_NAME, threadName } from './threadSync.js'
 
 /** Discord and Harmony both: at most 5 tags on a post, 20 tags in a forum. */
 export const POST_TAG_MAX = 5
@@ -26,8 +26,13 @@ const THREAD_STATE_CAP = 10_000
 const DISCORD_EPOCH_MS = 1420070400000n
 /** Discord archives an idle thread at or after autoArchiveDuration; an archive within a minute of it is Discord's. */
 const AUTO_ARCHIVE_SLACK_MS = 60_000
-/** How long after an edit of the bot's settles a THREAD_UPDATE matching it counts as its echo. */
-const OWN_EDIT_ECHO_MS = 30_000
+/** Discord's refusal of a post without a tag in a forum with REQUIRE_TAG. */
+export const DISCORD_TAG_REQUIRED = 40067
+
+function discordCode(err: unknown): number | undefined {
+  const code = (err as { code?: unknown } | null)?.code
+  return typeof code === 'number' ? code : undefined
+}
 
 /** A Discord forum tag (API GuildForumTag). */
 export interface DiscordForumTagLike {
@@ -40,8 +45,8 @@ export interface DiscordForumTagLike {
 /** A tag as ForumChannel.setAvailableTags takes it: no id for a new tag. */
 export type DiscordForumTagData = Omit<DiscordForumTagLike, 'id'> & { id?: string }
 
-/** A Discord forum post (a thread of a GUILD_FORUM): the fields forum sync reads and edits. */
-export interface DiscordPostLike {
+/** A Discord forum post (a thread of a GUILD_FORUM) as forum sync reads it. */
+export interface DiscordPostState {
   id: string
   name: string
   archived: boolean | null
@@ -52,7 +57,72 @@ export interface DiscordPostLike {
   autoArchiveDuration?: number | null
   lastMessageId?: string | null
   createdTimestamp?: number | null
+}
+
+/** A Discord forum post: the fields forum sync reads and edits. */
+export interface DiscordPostLike extends DiscordPostState {
   edit(options: DiscordPostEdit): Promise<unknown>
+}
+
+function postFlags(bits: number): { has(bit: number): boolean; bitfield: number } {
+  return { has: (bit: number) => (bits & bit) === bit, bitfield: bits }
+}
+
+/** A copy of a post's mirrored fields; discord.js changes its thread object as events arrive. */
+export function discordPostState(post: DiscordPostState): DiscordPostState {
+  return {
+    id: post.id,
+    name: post.name,
+    archived: post.archived,
+    locked: post.locked,
+    appliedTags: [...(post.appliedTags ?? [])],
+    flags: postFlags(post.flags?.bitfield ?? (isPinnedPost(post) ? ChannelFlags.Pinned : 0)),
+    archiveTimestamp: post.archiveTimestamp,
+    autoArchiveDuration: post.autoArchiveDuration,
+    lastMessageId: post.lastMessageId,
+    createdTimestamp: post.createdTimestamp,
+  }
+}
+
+/** A gateway THREAD_UPDATE payload (API channel object of a thread). */
+export interface RawThread {
+  id: string
+  guild_id?: string
+  parent_id?: string | null
+  owner_id?: string | null
+  type?: number
+  name?: string
+  flags?: number
+  applied_tags?: string[]
+  last_message_id?: string | null
+  thread_metadata?: {
+    archived?: boolean
+    locked?: boolean
+    archive_timestamp?: string | null
+    auto_archive_duration?: number | null
+    create_timestamp?: string | null
+  }
+}
+
+/** A THREAD_UPDATE payload as a post; createdTimestamp as discord.js reads it (null before 2022). */
+export function discordPostFromRaw(raw: RawThread): DiscordPostState {
+  const meta = raw.thread_metadata ?? {}
+  const time = (iso: string | null | undefined) => {
+    const ms = iso ? Date.parse(iso) : NaN
+    return Number.isFinite(ms) ? ms : null
+  }
+  return {
+    id: raw.id,
+    name: raw.name ?? '',
+    archived: !!meta.archived,
+    locked: !!meta.locked,
+    appliedTags: Array.isArray(raw.applied_tags) ? [...raw.applied_tags] : [],
+    flags: postFlags(typeof raw.flags === 'number' ? raw.flags : 0),
+    archiveTimestamp: time(meta.archive_timestamp),
+    autoArchiveDuration: meta.auto_archive_duration ?? null,
+    lastMessageId: raw.last_message_id ?? null,
+    createdTimestamp: time(meta.create_timestamp),
+  }
 }
 
 export interface DiscordPostEdit {
@@ -170,7 +240,7 @@ function refusalKey(thread: Pick<HarmonyThread, 'applied_tags'>, tags: readonly 
 }
 
 /** Whether `post` holds every field `edit` set: Discord's THREAD_UPDATE for that edit. */
-function isEchoOf(edit: DiscordPostEdit, post: DiscordPostLike): boolean {
+function isEchoOf(edit: DiscordPostEdit, post: DiscordPostState): boolean {
   if (edit.name !== undefined && post.name !== edit.name) return false
   if (edit.archived !== undefined && !!post.archived !== edit.archived) return false
   if (edit.locked !== undefined && !!post.locked !== edit.locked) return false
@@ -295,14 +365,16 @@ export class ForumSync {
   private readonly loading = new Map<string, Promise<HarmonyForum | null>>()
   private readonly posts = new BoundedMap<string, PostState>(THREAD_STATE_CAP)
   private readonly queues = new Map<string, Promise<unknown>>()
-  private readonly warned = new Set<string>()
+  private readonly warned = new BoundedMap<string, true>(THREAD_STATE_CAP)
   /**
-   * Per Discord post, the edits of the bot whose THREAD_UPDATE has not come back. `until` is
-   * Infinity while the edit runs: Discord may send the event before it answers the edit.
+   * Per Discord post, in the order they were sent, the edits of the bot whose THREAD_UPDATE has not
+   * come back. `settled` once Discord answered the edit: Discord may send the event before that.
    */
-  private readonly ownEdits = new Map<string, Array<{ edit: DiscordPostEdit; until: number }>>()
+  private readonly ownEdits = new BoundedMap<string, Array<{ edit: DiscordPostEdit; settled: boolean }>>(THREAD_STATE_CAP)
   /** Harmony posts whose Discord post cannot open: thread id → refusalKey of the attempt. */
   private readonly refused = new BoundedMap<string, string>(THREAD_STATE_CAP)
+  /** Harmony posts the bridge gave a Discord tag of its own (fallbackTag): thread id → Discord tag id. */
+  private readonly fallbacks = new BoundedMap<string, string>(THREAD_STATE_CAP)
 
   constructor(private readonly deps: ForumSyncDeps) {}
 
@@ -315,7 +387,7 @@ export class ForumSync {
       this.deps.log.debug(msg)
       return
     }
-    this.warned.add(key)
+    this.warned.set(key, true)
     this.deps.log.warn(msg)
   }
 
@@ -567,7 +639,7 @@ export class ForumSync {
    * when it has none to give.
    */
   async discordTagsForPost(
-    thread: Pick<HarmonyThread, 'applied_tags' | 'channel_id'>,
+    thread: Pick<HarmonyThread, 'id' | 'applied_tags' | 'channel_id'>,
     discord: DiscordForumLike,
     managesThreads = false,
   ): Promise<string[] | null> {
@@ -576,7 +648,9 @@ export class ForumSync {
     const tags = forum ? toDiscordTags(applied, forum, discord.availableTags) : []
     if (tags.length > 0 || !requiresTag(discord)) return tags
     const fallback = fallbackTag(discord.availableTags, managesThreads)
-    return fallback ? [fallback] : null
+    if (!fallback) return null
+    this.fallbacks.set(thread.id, fallback)
+    return [fallback]
   }
 
   /** Whether the Discord post of `thread` was refused (refusePost) with the same tags on both sides. */
@@ -593,48 +667,95 @@ export class ForumSync {
     this.deps.log.warn(`Harmony thread ${thread.id} not bridged: ${why}. Its messages stay on Harmony until its tags change.`)
   }
 
+  private setMarks(postId: string, marks: Array<{ edit: DiscordPostEdit; settled: boolean }>) {
+    if (marks.length > 0) this.ownEdits.set(postId, marks)
+    else this.ownEdits.delete(postId)
+  }
+
   /** Edits a Discord post; Discord's THREAD_UPDATE for the edit is the bridge's own (takeOwnEdit). */
   private async editPost(post: Pick<DiscordPostLike, 'id' | 'edit'>, edit: DiscordPostEdit): Promise<void> {
-    const now = this.now()
-    for (const [id, marks] of this.ownEdits) {
-      const live = marks.filter(m => m.until > now)
-      if (live.length > 0) this.ownEdits.set(id, live)
-      else this.ownEdits.delete(id)
-    }
-    const mark = { edit, until: Infinity }
-    this.ownEdits.set(post.id, [...(this.ownEdits.get(post.id) ?? []), mark])
+    const mark = { edit, settled: false }
+    this.setMarks(post.id, [...(this.ownEdits.get(post.id) ?? []), mark])
     try {
       await post.edit(edit)
-      mark.until = this.now() + OWN_EDIT_ECHO_MS
+      mark.settled = true
     } catch (error) {
-      const left = (this.ownEdits.get(post.id) ?? []).filter(m => m !== mark)
-      if (left.length > 0) this.ownEdits.set(post.id, left)
-      else this.ownEdits.delete(post.id)
+      this.setMarks(post.id, (this.ownEdits.get(post.id) ?? []).filter(m => m !== mark))
       throw error
     }
   }
 
-  /** The edit of the bridge's that `after` is Discord's THREAD_UPDATE of, taken once; null for anyone else's. */
-  private takeOwnEdit(after: DiscordPostLike): DiscordPostEdit | null {
+  /**
+   * The edit of the bridge's that `after` is Discord's THREAD_UPDATE of, taken once; null for anyone
+   * else's. Discord sends a post's THREAD_UPDATEs in the order of its changes: an update that echoes
+   * no edit, or a later one, passes the answered edits before it, whose echoes did not come. Those
+   * are dropped.
+   */
+  private takeOwnEdit(after: DiscordPostState): DiscordPostEdit | null {
     const marks = this.ownEdits.get(after.id)
     if (!marks) return null
-    const now = this.now()
-    const live = marks.filter(m => m.until > now)
-    const i = live.findIndex(m => isEchoOf(m.edit, after))
-    const own = i >= 0 ? live.splice(i, 1)[0].edit : null
-    if (live.length > 0) this.ownEdits.set(after.id, live)
-    else this.ownEdits.delete(after.id)
-    return own
+    const i = marks.findIndex(m => isEchoOf(m.edit, after))
+    this.setMarks(after.id, marks.filter((m, j) => j !== i && (!m.settled || (i >= 0 && j > i))))
+    return i >= 0 ? marks[i].edit : null
+  }
+
+  /** `post` as the bridge's edits leave it: an edit whose echo has not come back sets its fields. */
+  private viewOf(post: DiscordPostState): { name: string; archived: boolean; locked: boolean; appliedTags: string[]; bits: number } {
+    const view = {
+      name: post.name,
+      archived: !!post.archived,
+      locked: !!post.locked,
+      appliedTags: [...(post.appliedTags ?? [])],
+      bits: post.flags?.bitfield ?? (isPinnedPost(post) ? ChannelFlags.Pinned : 0),
+    }
+    for (const { edit } of this.ownEdits.get(post.id) ?? []) {
+      if (edit.name !== undefined) view.name = edit.name
+      if (edit.archived !== undefined) view.archived = edit.archived
+      if (edit.locked !== undefined) view.locked = edit.locked
+      if (edit.appliedTags !== undefined) view.appliedTags = [...edit.appliedTags]
+      if (edit.flags !== undefined) view.bits = edit.flags
+    }
+    return view
+  }
+
+  /**
+   * Harmony's post in Discord's terms: the state before an update of a post discord.js held no copy
+   * of. Fields that differ from Harmony by design are taken as unchanged: the title of an opted-out
+   * owner or one Harmony shows as PLACEHOLDER_THREAD_NAME, the auto-archive duration, and the tags
+   * of a post Harmony holds untagged in a forum that requires one.
+   */
+  private harmonyView(
+    after: DiscordPostState,
+    current: PostState,
+    forum: HarmonyForum | null,
+    discord: DiscordForumLike | null,
+    keepName: boolean,
+  ): DiscordPostState {
+    let appliedTags = after.appliedTags
+    if (forum && discord) {
+      const mapped = toDiscordTags(current.applied_tags, forum, discord.availableTags, after.appliedTags)
+      if (mapped.length > 0 || !requiresTag(discord)) appliedTags = mapped
+    }
+    const bits = after.flags?.bitfield ?? 0
+    return {
+      ...after,
+      name: keepName || current.name === PLACEHOLDER_THREAD_NAME ? after.name : current.name,
+      archived: current.archived,
+      locked: current.locked,
+      appliedTags,
+      flags: postFlags(current.pinned ? bits | ChannelFlags.Pinned : bits & ~ChannelFlags.Pinned),
+    }
   }
 
   /**
    * A Discord post changed from `before` to `after`: Harmony's post takes the fields that changed
-   * and differ from it. `discord` is the forum (tags, pin); null for a thread of a text channel
-   * paired with a Harmony forum. `keepName`: the title is not sent (its author opted out).
+   * and differ from it. `before` null: discord.js held no copy of the post (harmonyView). `discord`
+   * is the forum (tags, pin); null for a thread of a text channel paired with a Harmony forum.
+   * `keepName`: the title is not sent (its author opted out).
    */
   async onDiscordPostUpdate(
-    before: DiscordPostLike,
-    after: DiscordPostLike,
+    before: DiscordPostState | null,
+    after: DiscordPostState,
     harmonyThreadId: string,
     harmonyChannelId: string,
     discord: DiscordForumLike | null,
@@ -648,6 +769,7 @@ export class ForumSync {
     if (!forum && !discord) return
     const current = await this.postState(harmonyThreadId)
     if (!current) return
+    before ??= this.harmonyView(after, current, forum, discord, !!opts.keepName)
 
     const patch: HarmonyThreadPatch = {}
     const name = threadName(after.name)
@@ -664,67 +786,102 @@ export class ForumSync {
       const pinned = isPinnedPost(after)
       if (own.flags === undefined && isPinnedPost(before) !== pinned && pinned !== current.pinned) patch.pinned = pinned
       if (own.appliedTags === undefined && !sameSet(before.appliedTags, after.appliedTags)) {
-        const tags = toHarmonyTags(after.appliedTags, discord.availableTags, forum, current.applied_tags)
+        // The tag the bridge gave a post Harmony holds untagged is Discord's while it stays on.
+        const given = this.fallbacks.get(harmonyThreadId)
+        const chosen = given && before.appliedTags.includes(given) ? after.appliedTags.filter(id => id !== given) : after.appliedTags
+        const tags = toHarmonyTags(chosen, discord.availableTags, forum, current.applied_tags)
         if (!sameSet(tags, current.applied_tags)) patch.applied_tags = tags
       }
     }
     if (Object.keys(patch).length === 0) return
 
-    const updated = await this.deps.harmony.updateThread(harmonyThreadId, patch)
+    let sent = patch
+    let updated: HarmonyThread | null
+    try {
+      updated = await this.deps.harmony.updateThread(harmonyThreadId, sent)
+    } catch (error) {
+      if (sent.name === undefined || !isAutomodBlocked(error)) throw error
+      // Harmony's AutoMod refuses the title alone; the rest of the same Discord edit goes.
+      this.warnOnce(`title:${after.id}`, `Harmony AutoMod refused the Discord title of post ${after.id}; Harmony keeps its own`)
+      sent = { ...patch }
+      delete sent.name
+      if (Object.keys(sent).length === 0) return
+      updated = await this.deps.harmony.updateThread(harmonyThreadId, sent)
+    }
     if (!updated) {
       this.deps.log.debug(`Harmony thread ${harmonyThreadId} not updated: it is gone`)
       return
     }
     this.noteHarmonyThread(updated)
-    this.deps.log.info(`Discord post ${after.id} → Harmony thread ${harmonyThreadId}: ${Object.keys(patch).join(', ')}`)
+    this.deps.log.info(`Discord post ${after.id} → Harmony thread ${harmonyThreadId}: ${Object.keys(sent).join(', ')}`)
   }
 
   /**
    * Harmony's thread changed (THREAD_UPDATE): the Discord post takes its title, lock, close, pin and
-   * tags where they differ. `discord` is the forum; null for a Discord text channel's thread.
-   * `keepName`: the post's Discord owner opted out and Harmony titles it 'Thread'; the Discord title
-   * changes only for a rename seen on Harmony.
+   * tags where they differ from the state the bridge's edits left it in (viewOf). `discord` is the
+   * forum; null for a Discord text channel's thread. `keepName`: the post's Discord owner opted
+   * out; the Discord title changes only for a rename seen on Harmony. Harmony's
+   * PLACEHOLDER_THREAD_NAME never reaches Discord. `managesThreads`: the bot holds Manage Threads in
+   * the Discord forum.
    */
   async onHarmonyThreadUpdate(
     thread: HarmonyThread,
     post: DiscordPostLike,
     discord: DiscordForumLike | null,
-    opts: { keepName?: boolean } = {},
+    opts: { keepName?: boolean; managesThreads?: boolean } = {},
   ): Promise<void> {
     const seen = this.posts.get(thread.id)
     this.noteHarmonyThread(thread)
+    const forum = discord ? await this.harmonyForum(thread.channel_id) : null
+    const view = this.viewOf(post)
     const others: DiscordPostEdit = {}
     const name = threadName(thread.name)
     const renamed = !opts.keepName || (!!seen && seen.name !== thread.name)
-    if (thread.name && renamed && name !== post.name) others.name = name
-    if (!!thread.locked !== !!post.locked) others.locked = !!thread.locked
+    if (thread.name && thread.name !== PLACEHOLDER_THREAD_NAME && renamed && name !== view.name) others.name = name
+    if (!!thread.locked !== view.locked) others.locked = !!thread.locked
     let pinning = false
     if (discord) {
-      const forum = await this.harmonyForum(thread.channel_id)
-      if (typeof thread.pinned === 'boolean' && thread.pinned !== isPinnedPost(post)) {
-        const bits = post.flags?.bitfield ?? (isPinnedPost(post) ? ChannelFlags.Pinned : 0)
-        others.flags = thread.pinned ? bits | ChannelFlags.Pinned : bits & ~ChannelFlags.Pinned
+      if (typeof thread.pinned === 'boolean' && thread.pinned !== ((view.bits & ChannelFlags.Pinned) !== 0)) {
+        others.flags = thread.pinned ? view.bits | ChannelFlags.Pinned : view.bits & ~ChannelFlags.Pinned
         pinning = thread.pinned
       }
       if (forum && Array.isArray(thread.applied_tags)) {
-        const tags = toDiscordTags(thread.applied_tags, forum, discord.availableTags, post.appliedTags)
-        // A forum that requires a tag keeps the post's tags rather than none.
-        if (!sameList(tags, post.appliedTags) && (tags.length > 0 || !requiresTag(discord))) others.appliedTags = tags
+        let tags = toDiscordTags(thread.applied_tags, forum, discord.availableTags, view.appliedTags)
+        // A post Harmony holds untagged keeps the tag the bridge gave it in a forum that requires one.
+        const given = this.fallbacks.get(thread.id)
+        if (tags.length > 0) this.fallbacks.delete(thread.id)
+        else if (given && requiresTag(discord) && sameList(view.appliedTags, [given])) tags = [given]
+        if (!sameList(tags, view.appliedTags)) others.appliedTags = tags
       }
     }
     // Harmony's inactivity close stays on Harmony; Discord runs its own timer.
-    const archive = !!thread.archived !== !!post.archived && !(thread.archived && thread.auto_archived) ? !!thread.archived : undefined
+    const archive = !!thread.archived !== view.archived && !(thread.archived && thread.auto_archived) ? !!thread.archived : undefined
     if (Object.keys(others).length === 0 && archive === undefined) return
 
-    try {
-      if (pinning && discord) await this.unpinOthers(discord, post.id)
+    const send = async (fields: DiscordPostEdit) => {
       // Discord edits an archived thread only while reopening it.
-      if (post.archived && Object.keys(others).length > 0) {
-        await this.editPost(post, { ...others, archived: false })
+      if (view.archived && Object.keys(fields).length > 0) {
+        await this.editPost(post, { ...fields, archived: false })
         if (archive !== false) await this.editPost(post, { archived: true })
       } else {
-        await this.editPost(post, { ...others, ...(archive !== undefined ? { archived: archive } : {}) })
+        await this.editPost(post, { ...fields, ...(archive !== undefined ? { archived: archive } : {}) })
       }
+    }
+    try {
+      if (pinning && discord) await this.unpinOthers(discord, post.id)
+      await send(others).catch(async error => {
+        if (!discord || others.appliedTags?.length !== 0 || discordCode(error) !== DISCORD_TAG_REQUIRED) throw error
+        // Discord refuses a post of this forum without a tag: it gets one Harmony did not remove.
+        const fallback = fallbackTag(discord.availableTags.filter(t => !view.appliedTags.includes(t.id)), !!opts.managesThreads)
+        if (fallback) {
+          others.appliedTags = [fallback]
+          this.fallbacks.set(thread.id, fallback)
+        } else {
+          delete others.appliedTags
+          this.warnOnce(`tagless:${post.id}`, `Discord post ${post.id} keeps its tags: its forum requires a tag and has no other the bot may apply`)
+        }
+        if (Object.keys(others).length > 0 || archive !== undefined) await send(others)
+      })
       this.deps.log.info(`Harmony thread ${thread.id} → Discord post ${post.id}: ${[...Object.keys(others), ...(archive !== undefined ? ['archived'] : [])].join(', ')}`)
     } catch (error) {
       this.warnOnce(`post:${discord?.id ?? post.id}`, `Discord post ${post.id} not updated (${errorText(error)}). The bot needs Manage Threads there.`)

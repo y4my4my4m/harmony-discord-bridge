@@ -4,7 +4,7 @@ import { autoArchiveDuration } from '../HarmonyClient.js'
 import { abortableSleep } from '../http.js'
 import { errorText, type Logger } from '../log.js'
 import type { Problem } from '../problems.js'
-import { isPrivateThread, threadName } from './threadSync.js'
+import { PLACEHOLDER_THREAD_NAME, isPrivateThread, threadName } from './threadSync.js'
 
 /**
  * How a run of a job ended. `waiting`: Harmony asked for a wait (its cap on running imports);
@@ -504,7 +504,7 @@ export class HistoryImporter {
     try {
       harmonyThreadId = await this.harmonyCall(run, () => this.deps.api.importThread(job.id, {
         discord_thread_id: thread.id,
-        name: starter.plainTitle ? 'Thread' : threadName(thread.name),
+        name: starter.plainTitle ? PLACEHOLDER_THREAD_NAME : threadName(thread.name),
         created_at: (thread.createdAt ?? snowflakeTime(thread.id)).toISOString(),
         starter_discord_message_id: starterAuthor !== null ? thread.id : null,
         // Discord titles a thread on a message from the message: Harmony 1.9.8 weighs its author's

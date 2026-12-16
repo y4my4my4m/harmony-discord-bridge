@@ -26,7 +26,7 @@ import {
   type ForumChannel,
   ChannelFlags,
 } from 'discord.js'
-import { CAPABILITY, HarmonyClient, HarmonyHttpError, isAuthorOptedOut, isAutomodBlocked, isDiscordMessageTaken, isForumPostRequired, isReplyOutOfScope } from '../HarmonyClient.js'
+import { CAPABILITY, HarmonyClient, HarmonyHttpError, isAuthorOptedOut, isAutomodBlocked, isDiscordMessageTaken, isForumPostRequired, isReplyOutOfScope, isThreadLocked } from '../HarmonyClient.js'
 import type { HarmonyForum, HarmonyThread } from '../HarmonyClient.js'
 import {
   MessageTranslator,
@@ -240,6 +240,8 @@ const DISCORD_UNKNOWN_USER = 10013
 const DISCORD_UNKNOWN_EMOJI = 10014
 const DISCORD_MISSING_PERMISSIONS = 50013
 const DISCORD_ENTITY_TOO_LARGE = 40005
+/** A post of a forum with REQUIRE_TAG opened without a tag. */
+const DISCORD_TAG_REQUIRED = 40067
 /** Discord MessageReferenceType.Forward. */
 const REFERENCE_FORWARD = 1
 
@@ -385,6 +387,8 @@ export class BridgeRuntime {
   private readonly webhookCache = new Map<string, Webhook>()
   private readonly webhookPermissionWarned = new Set<string>()
   private readonly manageMessagesWarned = new Set<string>()
+  /** Discord threads whose Harmony thread refused a relay as locked. */
+  private readonly lockedThreadWarned = new BoundedMap<string, true>(10_000)
   private instanceIcon: Promise<Buffer | null> | null = null
 
   readonly antiSpam = new DiscordAuthorLimiter()
@@ -1847,6 +1851,17 @@ export class BridgeRuntime {
     else this.log.debug(line)
   }
 
+  /** A relay into a locked Harmony thread: final, not retried; warned once per Discord thread. */
+  private noteLockedThread(msg: DiscordMessage) {
+    const line = `Harmony thread ${this.threads.knownHarmonyThread(msg.channelId) ?? '?'} is locked: Discord message ${msg.id} of thread ${msg.channelId} not relayed`
+    if (this.lockedThreadWarned.has(msg.channelId)) {
+      this.log.debug(line)
+      return
+    }
+    this.lockedThreadWarned.set(msg.channelId, true)
+    this.log.warn(line)
+  }
+
   /**
    * True for Harmony's refusal of an opted-out author (403 BRIDGE_AUTHOR_OPTED_OUT). The author
    * joins the list at once, so nothing more of theirs is sent before the list is read again.
@@ -2311,6 +2326,8 @@ export class BridgeRuntime {
     try {
       await this.threads.harmonyThreadFor(thread, harmonyChannelId)
     } catch (error) {
+      // A title AutoMod refused is no failure of the bridge; the thread's messages count as blocked.
+      if (isAutomodBlocked(error)) return
       if (!this.noteDrop('Discord thread → Harmony', error)) {
         this.log.error(`Failed to bridge Discord thread ${thread.id}: ${errorText(error)}`)
       }
@@ -2468,6 +2485,10 @@ export class BridgeRuntime {
       if (this.noteOptedOut(error, msg.author.id)) return
       if (isDiscordMessageTaken(error)) {
         this.log.debug(`Discord message ${msg.id} is already on Harmony, stored by another bot; not relayed`)
+        return
+      }
+      if (isThreadLocked(error)) {
+        this.noteLockedThread(msg)
         return
       }
       if (isForumPostRequired(error)) {
@@ -2869,8 +2890,23 @@ export class BridgeRuntime {
       return
     }
     this.forums.noteHarmonyThread(thread)
-    const appliedTags = await this.forums.discordTagsForPost(thread, forum as unknown as DiscordForumLike)
-    await this.relayHarmonyMessage(msg, forum, null, { harmonyThreadId: thread.id, name: thread.name, appliedTags, thread })
+    const me = forum.client.user
+    const managesThreads = !!me && !!forum.permissionsFor(me)?.has(PermissionFlagsBits.ManageThreads)
+    const appliedTags = await this.forums.discordTagsForPost(thread, forum as unknown as DiscordForumLike, managesThreads)
+    if (this.forums.postRefused(thread, appliedTags)) {
+      this.log.debug(`Harmony thread ${thread.id}: Discord forum ${forum.id} refused its post; message ${msg.id} not bridged`)
+      return
+    }
+    if (!appliedTags) {
+      this.forums.refusePost(thread, null, `Discord forum ${forum.id} requires a tag and has none the bot may apply`)
+      return
+    }
+    try {
+      await this.relayHarmonyMessage(msg, forum, null, { harmonyThreadId: thread.id, name: thread.name, appliedTags, thread })
+    } catch (error) {
+      if (discordCode(error) !== DISCORD_TAG_REQUIRED) throw error
+      this.forums.refusePost(thread, appliedTags, `Discord forum ${forum.id} requires a tag on new posts`)
+    }
   }
 
   /**

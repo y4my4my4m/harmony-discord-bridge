@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mkdtempSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { Collection, MessageType } from 'discord.js'
+import { ChannelFlags, Collection, MessageType, PermissionFlagsBits } from 'discord.js'
 import { BridgeRuntime } from '../src/runtime/BridgeRuntime.js'
 import { V2Directory } from '../src/v2/V2Directory.js'
 import { APPLICATION_FLAGS } from '../src/runtime/discordConnection.js'
@@ -81,6 +81,10 @@ async function setup(opts: {
   h2IsForum?: boolean
   webhook?: ReturnType<typeof fakeWebhook> | null
   capabilities?: string[]
+  /** The Discord forum's channel flags. */
+  forumFlags?: number
+  /** The bot's permissions in the Discord forum. */
+  forumPerms?: bigint[]
 } = {}) {
   const clients: FakeDiscordClient[] = []
   const fetchImpl = vi.fn(async (url: string | URL) => {
@@ -149,6 +153,8 @@ async function setup(opts: {
   const forum = fakeForumChannel(client, 'g1', '2001', {
     webhook,
     tags: opts.discordTags ?? [{ id: 'dt-bug', name: 'Bug' }, { id: 'dt-question', name: 'Question' }],
+    flags: opts.forumFlags,
+    perms: opts.forumPerms,
   })
   const text = fakeTextChannel(client, 'g1', '1001', { webhook: fakeWebhook('wh-text') })
   const textToForum = fakeTextChannel(client, 'g1', '3001', { webhook: fakeWebhook('wh-ideas') })
@@ -712,5 +718,238 @@ describe('post state', () => {
     await rt.onDiscordThreadUpdate(before, post)
     expect(h.updateThread).not.toHaveBeenCalled()
     expect(h.getForum).not.toHaveBeenCalled()
+  })
+})
+
+describe("Discord's echoes of the bridge's own post edits", () => {
+  const DAY = 86_400_000
+  const snowflake = (ms: number) => ((BigInt(ms) - 1420070400000n) << 22n).toString()
+
+  /**
+   * A paired post, closed on both sides unless `archived` is false, whose last message is `idleMs`
+   * old. Harmony answers each PATCH with a THREAD_UPDATE; Discord answers each edit with a
+   * THREAD_UPDATE of the post before and after it.
+   */
+  async function pairedPost(idleMs: number, archived = true) {
+    const ctx = await setup()
+    await harmonyUp(ctx.runtime)
+    const now = Date.now()
+    const post = fakePost(ctx.client, ctx.forum, 'dp-c', { name: 'Release plan', archived, appliedTags: ['dt-bug'] })
+    Object.assign(post, {
+      autoArchiveDuration: 1440, lastMessageId: snowflake(now - idleMs), createdTimestamp: now - 4 * DAY,
+      archiveTimestamp: archived ? now - 2 * DAY : null,
+    })
+    ctx.rt.threads.remember('dp-c', 'ht-c')
+    let harmony = thread({ id: 'ht-c', archived, applied_tags: ['ht-bug'], discord_thread_id: 'dp-c', auto_archive_duration: 1440 })
+    const fromHarmony: HarmonyThread[] = []
+    ctx.h.getThread.mockImplementation(async () => structuredClone(harmony))
+    ctx.h.updateThread.mockImplementation(async (_id, patch) => {
+      harmony = { ...harmony, ...patch, ...(patch.archived === false ? { auto_archived: false } : {}) }
+      fromHarmony.push(structuredClone(harmony))
+      return structuredClone(harmony)
+    })
+    const fromDiscord: Array<[any, any]> = []
+    const edit = post.edit
+    post.edit = vi.fn(async (o: any) => {
+      const before = postSnapshot(post)
+      await edit(o)
+      if (o.archived !== undefined && o.archived !== before.archived) post.archiveTimestamp = Date.now()
+      fromDiscord.push([before, postSnapshot(post)])
+      return post
+    })
+    /** A moderator's change on Harmony, as its THREAD_UPDATE reaches the bridge. */
+    const harmonyChange = async (over: Partial<HarmonyThread>) => {
+      harmony = { ...harmony, ...over }
+      ctx.runtime.harmony.emit('threadUpdate', structuredClone(harmony))
+      await flush()
+    }
+    /** Hands every echo to the bridge until both sides are quiet; answers the echoes still queued after `rounds`. */
+    const drain = async (rounds = 6) => {
+      for (let i = 0; i < rounds && (fromDiscord.length > 0 || fromHarmony.length > 0); i++) {
+        while (fromDiscord.length > 0) {
+          const [before, after] = fromDiscord.shift()!
+          await ctx.rt.onDiscordThreadUpdate(before, after)
+        }
+        while (fromHarmony.length > 0) {
+          ctx.runtime.harmony.emit('threadUpdate', fromHarmony.shift()!)
+          await flush()
+        }
+      }
+      return fromDiscord.length + fromHarmony.length
+    }
+    return { ...ctx, post, fromDiscord, harmonyChange, drain, harmonyNow: () => harmony }
+  }
+
+  it('a lock on a post closed and idle for days leaves both sides closed; Harmony is sent nothing', async () => {
+    const { post, h, harmonyChange, drain, harmonyNow } = await pairedPost(3 * DAY)
+
+    await harmonyChange({ locked: true })
+    expect(post.edit.mock.calls.map((c: any[]) => c[0])).toEqual([{ locked: true, archived: false }, { archived: true }])
+
+    expect(await drain()).toBe(0)
+    expect(h.updateThread).not.toHaveBeenCalled()
+    expect(post.edit).toHaveBeenCalledTimes(2)
+    expect([post.archived, post.locked]).toEqual([true, true])
+    expect([harmonyNow().archived, harmonyNow().locked]).toEqual([true, true])
+  })
+
+  it('a retag of a recently active closed post sends Harmony nothing and does not loop', async () => {
+    const { post, h, harmonyChange, drain, harmonyNow } = await pairedPost(60 * 60_000)
+
+    await harmonyChange({ applied_tags: ['ht-idea'] })
+    expect(post.edit.mock.calls.map((c: any[]) => c[0])).toEqual([{ appliedTags: ['dtag-idea'], archived: false }, { archived: true }])
+
+    expect(await drain()).toBe(0)
+    expect(h.updateThread).not.toHaveBeenCalled()
+    expect(post.edit).toHaveBeenCalledTimes(2)
+    expect([post.archived, post.appliedTags]).toEqual([true, ['dtag-idea']])
+    expect([harmonyNow().archived, harmonyNow().applied_tags]).toEqual([true, ['ht-idea']])
+  })
+
+  it('echoes that reach the bridge after Discord answered every edit are its own too', async () => {
+    const { post, h, rt, harmonyChange, fromDiscord } = await pairedPost(60 * 60_000, false)
+
+    await harmonyChange({ locked: true })
+    await harmonyChange({ locked: false })
+    expect(post.edit.mock.calls.map((c: any[]) => c[0])).toEqual([{ locked: true }, { locked: false }])
+
+    // discord.js applies an edit's answer to its cache first: an echo's "before" is the cache.
+    let cache = postSnapshot(post)
+    for (const [, after] of fromDiscord.splice(0)) {
+      await rt.onDiscordThreadUpdate(cache, after)
+      cache = after
+    }
+    expect(h.updateThread).not.toHaveBeenCalled()
+  })
+
+  it('a Discord change after the echoes reaches Harmony', async () => {
+    const { post, h, rt, harmonyChange, drain } = await pairedPost(3 * DAY)
+    await harmonyChange({ locked: true })
+    await drain()
+
+    const before = postSnapshot(post)
+    post.archived = false
+    await rt.onDiscordThreadUpdate(before, post)
+    expect(h.updateThread.mock.calls).toEqual([['ht-c', { archived: false }]])
+  })
+
+  it("an edit whose echo never came stops being the bridge's own after 30 s", async () => {
+    const { post, h, rt, harmonyChange, fromDiscord } = await pairedPost(60 * 60_000, false)
+    await harmonyChange({ locked: true })
+    fromDiscord.length = 0
+
+    // A Discord moderator unlocks, then locks again after the echo was due.
+    let before = postSnapshot(post)
+    post.locked = false
+    await rt.onDiscordThreadUpdate(before, post)
+    await vi.advanceTimersByTimeAsync(30_001)
+    before = postSnapshot(post)
+    post.locked = true
+    await rt.onDiscordThreadUpdate(before, post)
+    expect(h.updateThread.mock.calls).toEqual([['ht-c', { locked: false }], ['ht-c', { locked: true }]])
+  })
+})
+
+describe('a Discord forum that requires a tag', () => {
+  const REQUIRE_TAG = ChannelFlags.RequireTag
+  const MANAGES_THREADS = [
+    PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ManageWebhooks,
+    PermissionFlagsBits.AttachFiles, PermissionFlagsBits.ManageThreads,
+  ]
+
+  it("an untagged Harmony post opens with the forum's first tag anyone may apply, and keeps it", async () => {
+    const { runtime, rt, client, webhook, h } = await setup({
+      harmonyTags: [tag('ht-staff', 'Staff', { moderated: true })],
+      discordTags: [{ id: 'dt-staff', name: 'Staff', moderated: true }, { id: 'dt-question', name: 'Question' }],
+      forumFlags: REQUIRE_TAG,
+    })
+    await harmonyUp(runtime)
+    h.getThread.mockResolvedValue(thread({ id: 'ht-20', applied_tags: [] }))
+
+    await rt.onHarmonyMessageCreate(harmonyMessage({ id: 'hm-20', thread_id: 'ht-20', content: 'No tags here' }))
+
+    expect(webhook.send).toHaveBeenCalledTimes(1)
+    expect(webhook.send.mock.calls[0][0]).toMatchObject({ threadName: 'Release plan', appliedTags: ['dt-question'] })
+    const post = client.channels.cache.get('wh-1-msg-1')
+    expect(post.appliedTags).toEqual(['dt-question'])
+    expect(post.edit).not.toHaveBeenCalled()
+
+    // A Harmony change to the untagged post leaves its Discord tag on.
+    runtime.harmony.emit('threadUpdate', thread({ id: 'ht-20', name: 'Renamed', applied_tags: [], discord_thread_id: 'wh-1-msg-1' }))
+    await flush()
+    expect(post.edit.mock.calls.map((c: any[]) => c[0])).toEqual([{ name: 'Renamed' }])
+    expect(post.appliedTags).toEqual(['dt-question'])
+  })
+
+  it('with every tag moderated, a bot that manages threads applies the first', async () => {
+    const { runtime, rt, webhook, h } = await setup({
+      harmonyTags: [tag('ht-staff', 'Staff', { moderated: true }), tag('ht-team', 'Team', { moderated: true })],
+      discordTags: [{ id: 'dt-staff', name: 'Staff', moderated: true }, { id: 'dt-team', name: 'Team', moderated: true }],
+      forumFlags: REQUIRE_TAG,
+      forumPerms: MANAGES_THREADS,
+    })
+    await harmonyUp(runtime)
+    h.getThread.mockResolvedValue(thread({ id: 'ht-23', applied_tags: [] }))
+
+    await rt.onHarmonyMessageCreate(harmonyMessage({ id: 'hm-23', thread_id: 'ht-23', content: 'Staff only' }))
+
+    expect(webhook.send).toHaveBeenCalledTimes(1)
+    expect(webhook.send.mock.calls[0][0]).toMatchObject({ threadName: 'Release plan', appliedTags: ['dt-staff'] })
+  })
+
+  it('with no tag the bot may apply, a post is given up once: one log line, no Discord call', async () => {
+    const ctx = await setup({
+      harmonyTags: [tag('ht-staff', 'Staff', { moderated: true }), tag('ht-idea', 'Idea')],
+      discordTags: [{ id: 'dt-staff', name: 'Staff', moderated: true }],
+      forumFlags: REQUIRE_TAG,
+    })
+    // The bot cannot add Harmony's tags to the Discord forum.
+    ctx.forum.setAvailableTags.mockRejectedValue(discordError(50013, 'Missing Permissions', 403))
+    await harmonyUp(ctx.runtime)
+    ctx.h.getThread.mockResolvedValue(thread({ id: 'ht-21', applied_tags: [] }))
+    const warn = vi.spyOn(ctx.runtime.log, 'warn')
+    const error = vi.spyOn(ctx.runtime.log, 'error')
+    const posts = (id: string) => ctx.rt.onHarmonyMessageCreate(harmonyMessage({ id, thread_id: 'ht-21', content: id }))
+
+    for (const id of ['hm-21a', 'hm-21b', 'hm-21c']) await posts(id)
+
+    expect(ctx.webhook.send).not.toHaveBeenCalled()
+    expect(ctx.forum.threads.create).not.toHaveBeenCalled()
+    expect(warn.mock.calls.filter(c => String(c[0]).includes('ht-21'))).toHaveLength(1)
+    expect(error).not.toHaveBeenCalled()
+
+    // Its tags change, still with none Discord has: one more line, still no Discord call.
+    ctx.h.getThread.mockResolvedValue(thread({ id: 'ht-21', applied_tags: ['ht-idea'] }))
+    await posts('hm-21d')
+    await posts('hm-21e')
+    expect(ctx.webhook.send).not.toHaveBeenCalled()
+    expect(warn.mock.calls.filter(c => String(c[0]).includes('ht-21'))).toHaveLength(2)
+  })
+
+  it('a post Discord refuses for want of a tag is not tried again until its tags change', async () => {
+    const { runtime, rt, forum, webhook, h } = await setup()
+    await harmonyUp(runtime)
+    // The bridge reads no REQUIRE_TAG on the forum; Discord refuses all the same.
+    forum.flags = { has: () => false, bitfield: 0 }
+    const refused = discordError(40067, 'A tag is required to create a forum post in this channel')
+    webhook.send.mockRejectedValue(refused)
+    forum.threads.create.mockRejectedValue(refused)
+    h.getThread.mockResolvedValue(thread({ id: 'ht-22', applied_tags: [] }))
+    const warn = vi.spyOn(runtime.log, 'warn')
+    const error = vi.spyOn(runtime.log, 'error')
+    const posts = (id: string) => rt.onHarmonyMessageCreate(harmonyMessage({ id, thread_id: 'ht-22', content: id }))
+
+    for (const id of ['hm-22a', 'hm-22b', 'hm-22c']) await posts(id)
+
+    expect(webhook.send).toHaveBeenCalledTimes(1)
+    expect(forum.threads.create).toHaveBeenCalledTimes(1)
+    expect(warn.mock.calls.filter(c => String(c[0]).includes('ht-22'))).toHaveLength(1)
+    expect(error).not.toHaveBeenCalled()
+
+    // Tagged on Harmony, it is tried again.
+    h.getThread.mockResolvedValue(thread({ id: 'ht-22', applied_tags: ['ht-bug'] }))
+    await posts('hm-22d')
+    expect(webhook.send).toHaveBeenCalledTimes(2)
+    expect(webhook.send.mock.calls[1][0]).toMatchObject({ appliedTags: ['dt-bug'] })
   })
 })

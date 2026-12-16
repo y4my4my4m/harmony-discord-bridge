@@ -81,6 +81,11 @@ export function isForumPostRequired(err: unknown): boolean {
   return err instanceof HarmonyHttpError && err.status === 400 && err.code === 'FORUM_POST_REQUIRED'
 }
 
+/** A relay into a locked Harmony thread (403 "Thread is locked"); final, not retried. */
+export function isThreadLocked(err: unknown): boolean {
+  return err instanceof HarmonyHttpError && err.status === 403 && err.message === 'Thread is locked'
+}
+
 export function isDiscordMessageTaken(err: unknown): boolean {
   return err instanceof HarmonyHttpError && err.status === 409 && err.code === 'DISCORD_MESSAGE_ID_TAKEN'
 }

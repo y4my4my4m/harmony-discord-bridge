@@ -1,6 +1,6 @@
 import { EventEmitter } from 'events'
 import { vi } from 'vitest'
-import { Collection, Events, PermissionFlagsBits, type ClientOptions } from 'discord.js'
+import { ChannelFlags, Collection, Events, PermissionFlagsBits, type ClientOptions } from 'discord.js'
 
 /** discord.js Client stand-in: the members BridgeRuntime and SharedDiscordClient touch. */
 export class FakeDiscordClient extends EventEmitter {
@@ -248,7 +248,7 @@ export function fakeForumChannel(
   client: FakeDiscordClient,
   guildId: string,
   channelId: string,
-  opts: { perms?: bigint[]; webhook?: ReturnType<typeof fakeWebhook> | null; tags?: FakeForumTag[] } = {},
+  opts: { perms?: bigint[]; webhook?: ReturnType<typeof fakeWebhook> | null; tags?: FakeForumTag[]; flags?: number } = {},
 ) {
   const perms = opts.perms ?? [
     PermissionFlagsBits.ViewChannel,
@@ -256,11 +256,16 @@ export function fakeForumChannel(
     PermissionFlagsBits.ManageWebhooks,
     PermissionFlagsBits.AttachFiles,
   ]
+  const flags = opts.flags ?? 0
+  // Discord refuses a post without tags in a forum with REQUIRE_TAG: 40067.
+  const tagRequired = (appliedTags: string[] | undefined) => (flags & ChannelFlags.RequireTag) !== 0 && !appliedTags?.length
+  const refusal = () => discordError(40067, 'A tag is required to create a forum post in this channel')
   let n = 0
   const channel: any = {
     id: channelId,
     name: `forum-${channelId}`,
     type: 15,
+    flags: { has: (bit: number) => (flags & bit) === bit, bitfield: flags },
     guildId,
     parentId: null,
     rawPosition: 0,
@@ -286,13 +291,16 @@ export function fakeForumChannel(
           .filter((c: any) => c.parentId === channelId && !c.archived)
           .map((c: any) => [c.id, c])),
       })),
-      create: vi.fn(async ({ name, appliedTags }: { name: string; appliedTags?: string[] }) =>
-        fakePost(client, channel, `post-${++n}`, { name, appliedTags, ownerId: client.user?.id })),
+      create: vi.fn(async ({ name, appliedTags }: { name: string; appliedTags?: string[] }) => {
+        if (tagRequired(appliedTags)) throw refusal()
+        return fakePost(client, channel, `post-${++n}`, { name, appliedTags, ownerId: client.user?.id })
+      }),
     },
   }
   const opened = (hook: ReturnType<typeof fakeWebhook>) => {
     const send = hook.send
     hook.send = vi.fn(async (payload: any) => {
+      if (payload?.threadName && tagRequired(payload.appliedTags)) throw refusal()
       const sent = await send(payload)
       if (payload?.threadName) {
         fakePost(client, channel, sent.id, { name: payload.threadName, appliedTags: payload.appliedTags ?? [], ownerId: hook.id })

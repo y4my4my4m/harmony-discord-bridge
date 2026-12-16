@@ -244,8 +244,12 @@ threads. A post started on Harmony opens on Discord with its first message,
 posted as its Harmony author through the forum's webhook. Tags pair by name:
 each forum gets the tag names the other has, a post carries the tags of the
 same names, and a tag both forums have takes Harmony's moderated setting
-(only members who manage threads apply it). A tag deleted on one side while
-the bridge is stopped comes back from the other side at its next start.
+(only members who manage threads apply it). In a Discord forum that requires
+a tag, a post started on Harmony without a tag of a Discord name opens with
+the forum's first tag anyone may apply (with Manage Threads, its first tag);
+when there is none, the post stays on Harmony until its tags change and the
+bridge logs it once. A tag deleted on one side while the bridge is stopped
+comes back from the other side at its next start.
 Locking, closing and pinning a post follow both ways; Discord closing an idle
 post on its own closes nothing on Harmony. A Discord forum paired with a
 Harmony text channel, or with a Harmony before 1.9.10, carries posts as
@@ -269,7 +273,9 @@ seconds in a channel and 30 per minute across channels to Harmony; the same
 text sent again within 30 seconds is dropped. Dropped messages are counted in
 the log, without their contents. Harmony's AutoMod also applies its flood and
 duplicate rules to each Discord person; a message it blocks is not retried
-and is counted in the log the same way.
+and is counted in the log the same way. A Discord thread whose title it
+blocks is asked for once: its messages stay on Discord, counted the same way,
+until the thread is renamed.
 
 ## Discord commands
 

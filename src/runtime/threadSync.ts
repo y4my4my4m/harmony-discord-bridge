@@ -1,5 +1,5 @@
 import { ChannelType, type AnyThreadChannel, type TextChannel } from 'discord.js'
-import { HarmonyHttpError, type HarmonyClient } from '../HarmonyClient.js'
+import { HarmonyHttpError, isAutomodBlocked, type HarmonyClient } from '../HarmonyClient.js'
 import { BoundedMap } from '../utils/BoundedMap.js'
 import { errorText } from '../log.js'
 
@@ -98,6 +98,8 @@ export class ThreadSync {
   private readonly toHarmony = new BoundedMap<string, string>(THREAD_PAIR_CAP)
   private readonly toDiscord = new BoundedMap<string, string>(THREAD_PAIR_CAP)
   private readonly pending = new Map<string, Promise<string | null>>()
+  /** Discord threads whose title Harmony's AutoMod refused: id → the name refused, and the refusal. */
+  private readonly titleBlocked = new BoundedMap<string, { name: string; error: unknown }>(THREAD_PAIR_CAP)
 
   constructor(private readonly deps: ThreadSyncDeps) {}
 
@@ -129,6 +131,9 @@ export class ThreadSync {
     if (isPrivateThread(thread)) return null
     const cached = this.toHarmony.get(thread.id)
     if (cached) return cached
+    // A refused title is not asked again until the Discord thread is renamed.
+    const blocked = this.titleBlocked.get(thread.id)
+    if (blocked?.name === thread.name) throw blocked.error
     return this.once(`d:${thread.id}`, async () => {
       const post = isForumPost(thread)
       // A post the bridge is creating for a Harmony thread is paired once its creation settles.
@@ -159,6 +164,12 @@ export class ThreadSync {
           ...(starterDiscordUserId ? { starterDiscordUserId } : {}),
           ...(appliedTags.length > 0 ? { appliedTags } : {}),
           ...(thread.autoArchiveDuration ? { autoArchiveDuration: thread.autoArchiveDuration } : {}),
+        }).catch(error => {
+          if (isAutomodBlocked(error)) {
+            this.titleBlocked.set(thread.id, { name: thread.name, error })
+            this.deps.log.warn(`Harmony AutoMod refused the title of Discord thread ${thread.id}; its messages stay on Discord until it is renamed`)
+          }
+          throw error
         })
       }
       let created
@@ -173,6 +184,7 @@ export class ThreadSync {
         starter = null
         created = await create(null)
       }
+      this.titleBlocked.delete(thread.id)
       this.remember(thread.id, created.id)
       this.deps.log.info(`Discord thread ${thread.id} → Harmony thread ${created.id}${starter ? ` on ${starter}` : ''}`)
       return created.id

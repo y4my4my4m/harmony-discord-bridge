@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { ChannelType, Collection, MessageFlags, MessageType, PermissionFlagsBits } from 'discord.js'
-import { discordImportAccess, IMPORT_NOTICE_MARKER, IMPORT_NOTICE_TEXT } from '../src/runtime/importDiscord.js'
+import { discordImportAccess, FORUM_NOTICE_TEXT, FORUM_NOTICE_TITLE, IMPORT_NOTICE_MARKER, IMPORT_NOTICE_TEXT } from '../src/runtime/importDiscord.js'
 import { FakeDiscordClient, discordError } from './fakeDiscord.js'
 
 const SNOW = (n: number) => String(1_000_000_000_000_000_000n + BigInt(n))
@@ -80,9 +80,9 @@ describe('discordImportAccess channel checks', () => {
     expect(other.messages.fetch).not.toHaveBeenCalled()
   })
 
-  it.each([['forum', ChannelType.GuildForum], ['category', ChannelType.GuildCategory]])('refuses a %s channel, which holds no messages', async (_name, type) => {
+  it('refuses a category, which holds no messages', async () => {
     const { channel, access } = setup()
-    channel.type = type
+    channel.type = ChannelType.GuildCategory
     channel.isTextBased = () => false
     await expect(access.fetchPage('c1', undefined)).rejects.toMatchObject({ importError: 'discord_channel_unsupported' })
     await expect(access.fetchPins('c1')).rejects.toMatchObject({ importError: 'discord_channel_unsupported' })
@@ -318,5 +318,69 @@ describe('discordImportAccess threads', () => {
     expect(await access.starterMessageAuthor('c1', '5')).toBeNull()
     channel.messages = { fetch: vi.fn(async () => { throw discordError(50001) }) }
     await expect(access.starterMessageAuthor('c1', '5')).rejects.toMatchObject({ code: 50001 })
+  })
+})
+
+describe('discordImportAccess on a Discord forum', () => {
+  /** c1 as a forum: posts only, no messages or pins of its own. */
+  function forumSetup(opts: { active?: any[]; publicPages?: any[][] } = {}) {
+    const t = setup(opts)
+    t.channel.type = ChannelType.GuildForum
+    t.channel.isTextBased = () => false
+    delete t.channel.messages
+    t.channel.threads.create = vi.fn(async (_o: any) => ({ id: 'notice-post' }))
+    return t
+  }
+  const notice = (id: string, archivedAt: number | null) => thread(id, 'c1', archivedAt, { name: FORUM_NOTICE_TITLE, ownerId: 'bot-user' })
+
+  it('answers no messages and no pins of the forum itself, and reads its @everyone access', async () => {
+    const { access, guild } = forumSetup()
+    ;(guild as any).roles = { everyone: { id: 'g1' } }
+    await expect(access.fetchPage('c1', undefined)).resolves.toEqual([])
+    await expect(access.fetchPins('c1')).resolves.toEqual(new Set())
+    await expect(access.everyoneCanView('c1')).resolves.toBe(true)
+  })
+
+  it('opens a silent notice post once; an active or archived one of the bot counts', async () => {
+    const { access, channel } = forumSetup()
+    await access.ensureNotice('c1')
+    expect(channel.threads.create).toHaveBeenCalledWith({
+      name: FORUM_NOTICE_TITLE,
+      message: { content: FORUM_NOTICE_TEXT, allowedMentions: { parse: [] }, flags: MessageFlags.SuppressNotifications },
+    })
+    expect(FORUM_NOTICE_TEXT).toContain('older posts are being copied')
+
+    const active = forumSetup({ active: [notice('50', null)] })
+    await active.access.ensureNotice('c1')
+    expect(active.channel.threads.create).not.toHaveBeenCalled()
+
+    const archived = forumSetup({ publicPages: [[notice('51', 9000)]] })
+    await archived.access.ensureNotice('c1')
+    expect(archived.channel.threads.create).not.toHaveBeenCalled()
+
+    // A member's post of the same title is not the bot's notice.
+    const member = forumSetup({ active: [thread('52', 'c1', null, { name: FORUM_NOTICE_TITLE })] })
+    await member.access.ensureNotice('c1')
+    expect(member.channel.threads.create).toHaveBeenCalledTimes(1)
+  })
+
+  it('lists the posts, active then archived, without the bot\'s notice post', async () => {
+    const { access } = forumSetup({
+      active: [thread('11', 'c1', null), notice('50', null), thread('12', 'c1', null)],
+      publicPages: [[thread('3', 'c1', 7000), notice('51', 9000), thread('2', 'c1', 8000)]],
+    })
+    const first = await access.listThreads('c1', null)
+    expect(first.threads.map(t => t.id)).toEqual(['12', '11'])
+    expect(first.next).toEqual({ list: 'public', before: null })
+    const archived = await access.listThreads('c1', first.next)
+    expect(archived.threads.map(t => t.id)).toEqual(['2', '3'])
+  })
+
+  it('reads a post\'s starting message inside the post', async () => {
+    const { access, client } = forumSetup()
+    const fetch = vi.fn(async () => ({ author: { id: 'dana' } }))
+    client.channels.cache.set('77', { id: '77', guildId: 'g1', type: ChannelType.PublicThread, parentId: 'c1', isTextBased: () => true, isThread: () => true, messages: { fetch } })
+    await expect(access.starterMessageAuthor('c1', '77')).resolves.toBe('dana')
+    expect(fetch).toHaveBeenCalledWith({ message: '77', cache: false, force: true })
   })
 })

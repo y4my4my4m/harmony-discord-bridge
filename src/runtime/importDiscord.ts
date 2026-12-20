@@ -1,4 +1,4 @@
-import { MessageFlags, MessageType, PermissionFlagsBits, type Client, type GuildMember, type Message as DiscordMessage } from 'discord.js'
+import { ChannelType, MessageFlags, MessageType, PermissionFlagsBits, type Client, type GuildMember, type Message as DiscordMessage } from 'discord.js'
 import { isPrivateThread, supportsThreads } from './threadSync.js'
 import { importUnsupported, type ImportThreadLike, type ThreadListPage } from './historyImport.js'
 
@@ -33,6 +33,16 @@ function parseCursor(cursor: Record<string, unknown> | null): ThreadCursor {
 function archivedMs(thread: { archiveTimestamp?: number | null; archivedAt?: Date | null }): number {
   return thread.archiveTimestamp ?? thread.archivedAt?.getTime() ?? 0
 }
+
+/** A Discord forum: posts only, no messages or pins of its own. */
+const isForum = (channel: any): boolean => channel?.type === ChannelType.GuildForum
+
+/** Title of the bot's post telling a forum's members; the bot's notice post is found by it. */
+export const FORUM_NOTICE_TITLE = 'Bridged to Harmony'
+export const FORUM_NOTICE_TEXT = '**This forum is bridged to Harmony.** Posts here also appear in a Harmony forum, and older posts are being copied there now. `/bridge-privacy` opts you out or erases your copied messages.'
+
+const isNoticePost = (thread: { ownerId?: string | null; name?: string | null }, botId: string | undefined): boolean =>
+  !!botId && thread.ownerId === botId && thread.name === FORUM_NOTICE_TITLE
 
 /** Fixed start of the pinned notice; the bot's notice in a channel is found by it. */
 export const IMPORT_NOTICE_MARKER = '**This channel is bridged to Harmony.**'
@@ -102,8 +112,26 @@ export function discordImportAccess(getClient: () => Client | null, guildId: () 
     if (!bridged || (channel.guildId ?? channel.guild?.id) !== bridged) {
       throw importUnsupported(`Discord channel ${id} is not in this bridge's server`)
     }
-    if (channel.isTextBased?.() !== true) throw importUnsupported(`Discord channel ${id} holds no messages (type ${channel.type})`)
+    if (channel.isTextBased?.() !== true && !isForum(channel)) {
+      throw importUnsupported(`Discord channel ${id} holds no messages (type ${channel.type})`)
+    }
     return channel
+  }
+
+  /** The bot's notice post in a forum, active or among the latest archived; created silently when there is none. */
+  async function ensureForumNotice(forum: any): Promise<void> {
+    const botId = client().user?.id
+    const active = await forum.guild.channels.fetchActiveThreads()
+    for (const thread of active.threads.values()) {
+      if (thread.parentId === forum.id && isNoticePost(thread, botId)) return
+    }
+    const archived = await forum.threads.fetchArchived({ type: 'public', limit: 50 })
+    for (const thread of archived.threads.values()) if (isNoticePost(thread, botId)) return
+    // @silent: members are told without a push notification.
+    await forum.threads.create({
+      name: FORUM_NOTICE_TITLE,
+      message: { content: FORUM_NOTICE_TEXT, allowedMentions: { parse: [] }, flags: MessageFlags.SuppressNotifications },
+    })
   }
 
   /** A paired channel: text-based and not a thread. */
@@ -136,6 +164,7 @@ export function discordImportAccess(getClient: () => Client | null, guildId: () 
     async fetchPage(channelId, before) {
       const channel = await channelOf(channelId)
       if (isPrivateThread(channel)) throw importUnsupported(`Discord thread ${channelId} is private`)
+      if (isForum(channel)) return []
       const page = await channel.messages.fetch({ limit: 100, cache: false, ...(before ? { before } : {}) })
       return (Array.from(page.values()) as DiscordMessage[]).sort(byIdDesc)
     },
@@ -143,6 +172,7 @@ export function discordImportAccess(getClient: () => Client | null, guildId: () 
     async fetchPins(channelId) {
       const channel = await pairChannel(channelId)
       const pins = new Set<string>()
+      if (isForum(channel)) return pins
       for await (const items of pinPages(channel)) {
         for (const item of items) pins.add(item.message.id)
       }
@@ -164,6 +194,7 @@ export function discordImportAccess(getClient: () => Client | null, guildId: () 
 
     async ensureNotice(channelId) {
       const channel = await pairChannel(channelId)
+      if (isForum(channel)) return ensureForumNotice(channel)
       const botId = client().user?.id
       for await (const items of pinPages(channel)) {
         for (const item of items) {
@@ -188,10 +219,12 @@ export function discordImportAccess(getClient: () => Client | null, guildId: () 
       // already in the private list ends the listing.
       if (cursor.list === 'private') return { threads: [], next: null }
       const channel = await pairChannel(channelId)
+      const botId = client().user?.id
 
       if (cursor.list === 'active') {
         const active = await channel.guild.channels.fetchActiveThreads()
-        const inChannel = (Array.from(active.threads.values()) as any[]).filter(t => t.parentId === channelId)
+        // The bot's notice post is not part of the forum's history.
+        const inChannel = (Array.from(active.threads.values()) as any[]).filter(t => t.parentId === channelId && !isNoticePost(t, botId))
         const threads = inChannel.filter(t => !isPrivateThread(t)).sort(byIdDesc)
         return {
           threads: threads as ImportThreadLike[],
@@ -210,7 +243,7 @@ export function discordImportAccess(getClient: () => Client | null, guildId: () 
       })
       const all = (Array.from(res.threads.values()) as any[])
         .sort((a, b) => archivedMs(b) - archivedMs(a) || byIdDesc(a, b))
-      const threads = all.filter(t => !isPrivateThread(t))
+      const threads = all.filter(t => !isPrivateThread(t) && !isNoticePost(t, botId))
       const next: ThreadCursor | null = res.hasMore && all.length > 0
         ? { list: 'public', before: new Date(archivedMs(all[all.length - 1])).toISOString() }
         : null
@@ -231,8 +264,10 @@ export function discordImportAccess(getClient: () => Client | null, guildId: () 
 
     async starterMessageAuthor(channelId, threadId) {
       const channel = await pairChannel(channelId)
+      // A forum post's starting message is inside the post, under the post's id.
+      const holder = isForum(channel) ? await channelOf(threadId) : channel
       try {
-        const message = await channel.messages.fetch({ message: threadId, cache: false, force: true })
+        const message = await holder.messages.fetch({ message: threadId, cache: false, force: true })
         return typeof message?.author?.id === 'string' ? message.author.id : null
       } catch (err) {
         if (discordCode(err) === UNKNOWN_MESSAGE) return null

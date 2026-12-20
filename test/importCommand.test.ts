@@ -41,6 +41,8 @@ function setup(opts: {
   hidden?: string[]
   /** Discord channel ids the invoker can view without Read Message History. */
   noHistory?: string[]
+  /** A paired Discord forum, d4. */
+  forum?: boolean
 } = {}) {
   const api = {
     listImports: vi.fn(async () => [job()]),
@@ -54,6 +56,7 @@ function setup(opts: {
     { discord: 'd1', harmony: 'h1', direction: 'both' },
     { discord: 'd2', harmony: 'h2', direction: 'to_harmony' },
     { discord: 'd3', harmony: 'h3', direction: 'to_discord' },
+    ...(opts.forum ? [{ discord: 'd4', harmony: 'h4', direction: 'both' }] : []),
   ]
   const rt: any = {
     mode: 'v2',
@@ -190,6 +193,14 @@ describe('/bridge import-history', () => {
     expect(prompt(t)).toContain('Import the history of 2 channels into Harmony? <#d1>, <#d2>')
     expect(t.api.startImports).toHaveBeenCalledWith(['d1', 'd2'], { id: 'u1', username: 'dana' })
     expect(edited(t)).toContain('2 channel(s)')
+  })
+
+  it('scope:all starts a paired forum with the channels, and says a notice post tells its members', async () => {
+    const t = setup({ scope: 'all', forum: true })
+    await handleInteraction(t.rt, t.interaction)
+    expect(prompt(t)).toContain('Import the history of 3 channels into Harmony? <#d1>, <#d2>, <#d4>')
+    expect(prompt(t)).toContain('a notice post in each forum')
+    expect(t.api.startImports).toHaveBeenCalledWith(['d1', 'd2', 'd4'], { id: 'u1', username: 'dana' })
   })
 
   it('scope:all leaves out the channels the invoker cannot view and names them', async () => {

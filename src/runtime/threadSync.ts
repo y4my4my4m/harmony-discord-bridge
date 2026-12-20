@@ -1,5 +1,5 @@
 import { ChannelType, type AnyThreadChannel, type TextChannel } from 'discord.js'
-import { HarmonyHttpError, type HarmonyClient } from '../HarmonyClient.js'
+import { HarmonyHttpError, isAutomodBlocked, isBotRefused, isChannelPermissionRefused, type HarmonyClient } from '../HarmonyClient.js'
 import { BoundedMap } from '../utils/BoundedMap.js'
 import { errorText } from '../log.js'
 
@@ -7,6 +7,13 @@ import { errorText } from '../log.js'
 const THREAD_PAIR_CAP = 10_000
 /** Discord thread names: 1 to 100 characters. */
 const THREAD_NAME_MAX = 100
+/** A Discord thread Harmony refused the bridge's bot is asked for again after this long. */
+const REFUSAL_RETRY_MS = 10 * 60_000
+/**
+ * Harmony's title for a thread whose own it does not show: AutoMod blocked it, its starter was
+ * erased, left before a history import, or opted out.
+ */
+export const PLACEHOLDER_THREAD_NAME = 'Thread'
 
 /** The Harmony author a Discord thread is posted as. */
 export interface ThreadAuthor {
@@ -22,6 +29,15 @@ export interface ThreadAnchor {
 
 type DiscordThreadLike = Pick<AnyThreadChannel, 'id' | 'name' | 'ownerId' | 'type'> & {
   createdTimestamp?: number | null
+  autoArchiveDuration?: number | null
+  parentId?: string | null
+  parent?: { type?: number } | null
+  appliedTags?: string[]
+}
+
+/** Whether a Discord thread is a forum post (a thread of a GUILD_FORUM). */
+export function isForumPost(thread: { parent?: { type?: number } | null } | null | undefined): boolean {
+  return thread?.parent?.type === ChannelType.GuildForum
 }
 
 /** Discord's epoch, 2015-01-01T00:00:00Z, in Unix ms: a snowflake holds ms since it above bit 22. */
@@ -66,12 +82,17 @@ export interface ThreadSyncDeps {
   discordMessageFor(harmonyMessageId: string, harmonyChannelId: string): Promise<string | null>
   /** Drops a mapping whose Harmony message is gone. */
   forgetHarmonyMessage?(harmonyMessageId: string): void
+  /** Harmony tags for the Harmony post of a Discord forum post (forumSync.ts). */
+  forumPostTags?(thread: DiscordThreadLike, harmonyChannelId: string): Promise<string[]>
+  /** Settles once posts the bridge is creating in the Discord forum `forumId` are paired. */
+  forumPostsSettled?(forumId: string): Promise<void>
   log: { info(msg: string): void; warn(msg: string): void; debug(msg: string): void }
+  now?: () => number
 }
 
 export function threadName(name: string | null | undefined): string {
   const trimmed = (name ?? '').trim()
-  return (trimmed || 'Thread').slice(0, THREAD_NAME_MAX)
+  return (trimmed || PLACEHOLDER_THREAD_NAME).slice(0, THREAD_NAME_MAX)
 }
 
 /**
@@ -85,17 +106,83 @@ export class ThreadSync {
   private readonly toHarmony = new BoundedMap<string, string>(THREAD_PAIR_CAP)
   private readonly toDiscord = new BoundedMap<string, string>(THREAD_PAIR_CAP)
   private readonly pending = new Map<string, Promise<string | null>>()
+  /**
+   * Discord threads Harmony refused (403): id → the thread name refused, the refusal, and when it
+   * lapses. A title AutoMod blocked holds until the thread is renamed; a refusal of the bridge's
+   * bot also lapses after REFUSAL_RETRY_MS.
+   */
+  private readonly refusals = new BoundedMap<string, { name: string; error: unknown; until: number }>(THREAD_PAIR_CAP)
+  /** Discord threads whose refusal of the bridge's bot was logged: id → the line. */
+  private readonly refusalLogged = new BoundedMap<string, string>(THREAD_PAIR_CAP)
+  /**
+   * Discord threads with a refusal that names no channel permission, and no write Harmony took
+   * since: id → the first such refusal.
+   */
+  private readonly firstRefusals = new BoundedMap<string, unknown>(THREAD_PAIR_CAP)
 
   constructor(private readonly deps: ThreadSyncDeps) {}
+
+  private now(): number {
+    return this.deps.now?.() ?? Date.now()
+  }
+
+  /** The refusal holding for `thread`, or undefined. */
+  private refusalOf(thread: Pick<DiscordThreadLike, 'id' | 'name'>): { error: unknown } | undefined {
+    const held = this.refusals.get(thread.id)
+    return held && held.name === thread.name && held.until > this.now() ? held : undefined
+  }
+
+  /**
+   * Harmony refused the bridge's bot a write in `thread` (isBotRefused). A missing channel
+   * permission holds the thread at once; any other refusal holds it from the second in a row. Of a
+   * held thread nothing is asked for until it is renamed, REFUSAL_RETRY_MS pass, or the bridge
+   * restarts; the hold is logged once per answer. Returns whether the thread is held.
+   */
+  refuse(thread: Pick<DiscordThreadLike, 'id' | 'name'>, error: unknown, harmonyChannelId: string): boolean {
+    const line = `Harmony answered 403 for Discord thread ${thread.id} (Harmony channel ${harmonyChannelId}): ${errorText(error)}`
+    if (this.refusalOf(thread)) {
+      this.deps.log.debug(line)
+      return true
+    }
+    if (!isChannelPermissionRefused(error)) {
+      const first = this.firstRefusals.get(thread.id)
+      if (first === undefined) this.firstRefusals.set(thread.id, error)
+      // A refused creation rejects with one error for every message that waited on it.
+      if (first === undefined || first === error) return false
+    }
+    this.refusals.set(thread.id, { name: thread.name, error, until: this.now() + REFUSAL_RETRY_MS })
+    if (this.refusalLogged.get(thread.id) === line) {
+      this.deps.log.debug(line)
+      return true
+    }
+    this.refusalLogged.set(thread.id, line)
+    this.deps.log.warn(`${line}. Its messages stay on Discord; the bridge asks again in 10 minutes or when the thread is renamed.`)
+    return true
+  }
+
+  /** Harmony took a write in a Discord thread's Harmony thread. */
+  accepted(discordThreadId: string): void {
+    this.firstRefusals.delete(discordThreadId)
+  }
 
   remember(discordThreadId: string, harmonyThreadId: string): void {
     this.toHarmony.set(discordThreadId, harmonyThreadId)
     this.toDiscord.set(harmonyThreadId, discordThreadId)
   }
 
+  /** Cached Harmony thread of a Discord thread, without a lookup. */
+  knownHarmonyThread(discordThreadId: string): string | undefined {
+    return this.toHarmony.get(discordThreadId)
+  }
+
   /** Cached Discord thread of a Harmony thread, without a lookup. */
   knownDiscordThread(harmonyThreadId: string): string | undefined {
     return this.toDiscord.get(harmonyThreadId)
+  }
+
+  /** The running creation of a Discord thread's Harmony thread, settled when it fails too; undefined without one. */
+  creating(discordThreadId: string): Promise<unknown> | undefined {
+    return this.pending.get(`d:${discordThreadId}`)?.catch(() => null)
   }
 
   private once(key: string, run: () => Promise<string | null>): Promise<string | null> {
@@ -109,15 +196,26 @@ export class ThreadSync {
   /** The Harmony thread for a Discord thread whose parent is paired with `harmonyChannelId`. */
   async harmonyThreadFor(thread: DiscordThreadLike, harmonyChannelId: string): Promise<string | null> {
     if (isPrivateThread(thread)) return null
+    const refused = this.refusalOf(thread)
+    if (refused) throw refused.error
     const cached = this.toHarmony.get(thread.id)
     if (cached) return cached
     return this.once(`d:${thread.id}`, async () => {
+      const post = isForumPost(thread)
+      // A post the bridge is creating for a Harmony thread is paired once its creation settles.
+      if (post && thread.parentId && this.deps.forumPostsSettled) {
+        await this.deps.forumPostsSettled(thread.parentId)
+        const paired = this.toHarmony.get(thread.id)
+        if (paired) return paired
+      }
       const found = await this.deps.harmony.lookupThreadByDiscordId(harmonyChannelId, thread.id)
       if (found) {
         this.remember(thread.id, found.id)
         return found.id
       }
-      let starter = await this.deps.harmonyMessageFor(thread.id, harmonyChannelId)
+      // A forum post's starting message is inside it, under the post's id: the post starts standalone.
+      let starter = post ? null : await this.deps.harmonyMessageFor(thread.id, harmonyChannelId)
+      const appliedTags = post ? await this.deps.forumPostTags?.(thread, harmonyChannelId).catch(() => []) ?? [] : []
       const discordUser = await this.deps.threadStarter?.(thread).catch(() => null) ?? null
       const createdAt = threadCreatedAt(thread)
       // Discord titles a thread on a message from the message. Its Harmony copy names its author;
@@ -130,6 +228,16 @@ export class ThreadSync {
           ...(discordUser ? { discordUser } : {}),
           ...(createdAt ? { createdAt } : {}),
           ...(starterDiscordUserId ? { starterDiscordUserId } : {}),
+          ...(appliedTags.length > 0 ? { appliedTags } : {}),
+          ...(thread.autoArchiveDuration ? { autoArchiveDuration: thread.autoArchiveDuration } : {}),
+        }).catch(error => {
+          if (isAutomodBlocked(error)) {
+            this.refusals.set(thread.id, { name: thread.name, error, until: Infinity })
+            this.deps.log.warn(`Harmony AutoMod refused the title of Discord thread ${thread.id}; its messages stay on Discord until it is renamed`)
+          } else if (isBotRefused(error)) {
+            this.refuse(thread, error, harmonyChannelId)
+          }
+          throw error
         })
       }
       let created
@@ -144,6 +252,8 @@ export class ThreadSync {
         starter = null
         created = await create(null)
       }
+      this.refusals.delete(thread.id)
+      this.accepted(thread.id)
       this.remember(thread.id, created.id)
       this.deps.log.info(`Discord thread ${thread.id} → Harmony thread ${created.id}${starter ? ` on ${starter}` : ''}`)
       return created.id
@@ -155,7 +265,8 @@ export class ThreadSync {
    * a Harmony thread without a pair gets a new Discord thread; otherwise it answers null (an
    * edit, delete or reaction never creates one). An archived Discord thread is reopened; a
    * locked one is not. `author` is the Harmony thread's creator, whom a new standalone
-   * Discord thread is posted as.
+   * Discord thread is posted as. A Discord forum post starts with its first message, so in a
+   * forum this creates none.
    */
   async discordThreadFor(
     harmonyThreadId: string,
@@ -168,6 +279,7 @@ export class ThreadSync {
       this.deps.log.debug(`Harmony thread ${harmonyThreadId}: Discord channel ${parent?.id} has no threads; not bridged`)
       return null
     }
+    if ((parent as { type?: number }).type === ChannelType.GuildForum) create = false
     const id = this.toDiscord.get(harmonyThreadId) ?? await this.once(`h:${harmonyThreadId}:${create}`, async () => {
       const info = await this.deps.harmony.getThread(harmonyThreadId)
       if (!info) return null

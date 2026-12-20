@@ -8,7 +8,9 @@ import { V2Directory } from '../src/v2/V2Directory.js'
 import { APPLICATION_FLAGS } from '../src/runtime/discordConnection.js'
 import { Logger } from '../src/log.js'
 import type { PairWriter } from '../src/runtime/PairDirectory.js'
-import type { HarmonyThread } from '../src/HarmonyClient.js'
+import { HarmonyHttpError, isAutomodBlocked, type HarmonyThread } from '../src/HarmonyClient.js'
+import { silentLogger } from '../src/log.js'
+import { ThreadSync } from '../src/runtime/threadSync.js'
 import { FakeDiscordClient, appResponse, fakeTextChannel, fakeThread, fakeWebhook } from './fakeDiscord.js'
 
 // Threads across the bridge (bridge 2.4 with the Harmony 1.7.5 gateway thread routes; thread
@@ -87,7 +89,7 @@ async function setup() {
   client.ready()
   h.emit('ready', { bot: { id: 'hb', username: 'bridge' } })
   await vi.advanceTimersByTimeAsync(0)
-  return { runtime, client, channel, webhook, h: spies, rt: runtime as any }
+  return { runtime, client, channel, webhook, h: spies, rt: runtime as any, fetchImpl }
 }
 
 function discordMessage(over: Record<string, any> = {}) {
@@ -215,6 +217,15 @@ describe('Discord → Harmony threads', () => {
       createdAt: new Date(Number((1500000000000000400n >> 22n) + 1420070400000n)).toISOString(),
     })
     expect(onBridged.fetchStarterMessage).not.toHaveBeenCalled()
+    await runtime.stop()
+  })
+
+  it("gives the Harmony thread its Discord thread's auto-archive duration", async () => {
+    const { rt, runtime, client, channel, h } = await setup()
+    const week = fakeThread(client, channel, '1500000000000000500', { name: 'Week long' })
+    week.autoArchiveDuration = 10080
+    await rt.onDiscordThreadCreate(week)
+    expect(h.createThread).toHaveBeenLastCalledWith('h1', 'Week long', expect.objectContaining({ autoArchiveDuration: 10080 }))
     await runtime.stop()
   })
 
@@ -347,6 +358,285 @@ describe('Harmony → Discord threads', () => {
     rt.harmonyToDiscordMessages.set('hm-f', 'dm-f')
     await rt.onHarmonyMessageUpdate(harmonyMessage({ id: 'hm-f', thread_id: 'ht-6', content: 'x', content_raw: [{ type: 'text', text: 'x' }] }))
     expect(channel.threads.create).not.toHaveBeenCalled()
+    await runtime.stop()
+  })
+})
+
+describe('a Discord thread whose title Harmony AutoMod refuses', () => {
+  const blocked = () => new HarmonyHttpError("Blocked by the server's AutoMod", 403, 'AUTOMOD_BLOCKED')
+
+  it('is asked of Harmony once until the Discord thread is renamed', async () => {
+    let creates = 0
+    const sync = new ThreadSync({
+      harmony: {
+        lookupThreadByDiscordId: async () => null,
+        createThread: async () => {
+          creates++
+          throw blocked()
+        },
+        getThread: async () => null,
+        pairThread: async () => null,
+      } as any,
+      harmonyMessageFor: async () => null,
+      discordMessageFor: async () => null,
+      log: silentLogger,
+    })
+    const t: any = { id: '1300000000000000001', name: 'title AutoMod blocks', ownerId: '77', type: 11, createdTimestamp: Date.now() }
+    const outcome = () => sync.harmonyThreadFor(t, 'h1').then(() => 'relayed', e => (isAutomodBlocked(e) ? 'blocked' : 'failed'))
+
+    const outcomes: string[] = []
+    for (let i = 0; i < 5; i++) outcomes.push(await outcome())
+    expect(outcomes).toEqual(['blocked', 'blocked', 'blocked', 'blocked', 'blocked'])
+    expect(creates).toBe(1)
+
+    t.name = 'renamed'
+    expect(await outcome()).toBe('blocked')
+    expect(creates).toBe(2)
+  })
+
+  it('its messages stay on Discord after one create, each counted as blocked, none logged as an error', async () => {
+    const { rt, runtime, client, channel, h } = await setup()
+    const create = h.createThread.getMockImplementation()!
+    h.createThread.mockRejectedValue(blocked())
+    const error = vi.spyOn(rt.log, 'error')
+    const t = fakeThread(client, channel, 'dt-blocked', { name: 'Blocked title', ownerId: 'du-1' })
+
+    await rt.onDiscordThreadCreate(t)
+    for (let i = 1; i <= 5; i++) {
+      await rt.onDiscordMessage(discordMessage({ id: `dm-b${i}`, channelId: 'dt-blocked', channel: t, content: `reply ${i}` }))
+    }
+    expect(h.createThread).toHaveBeenCalledTimes(1)
+    expect(h.lookupThread).toHaveBeenCalledTimes(1)
+    expect(h.sendMessage).not.toHaveBeenCalled()
+    expect(rt.automodBlocked).toBe(5)
+    expect(error).not.toHaveBeenCalled()
+
+    // Renamed on Discord, the thread is asked for again and its messages flow.
+    h.createThread.mockImplementation(create)
+    t.name = 'Better title'
+    await rt.onDiscordMessage(discordMessage({ id: 'dm-b6', channelId: 'dt-blocked', channel: t, content: 'after the rename' }))
+    expect(h.createThread).toHaveBeenCalledTimes(2)
+    expect(h.sendMessage.mock.calls.map(c => [c[0], c[4]])).toEqual([['h1', 'ht-new']])
+    await runtime.stop()
+  })
+})
+
+describe('a Discord thread Harmony refuses the bridge\'s bot (403, a channel permission)', () => {
+  const noThreads = () => new HarmonyHttpError('Missing permission in this channel: create_public_threads', 403)
+
+  it('is asked of Harmony once per 10 minutes, and again when renamed', async () => {
+    const calls: string[] = []
+    let starterFetches = 0
+    const sync = new ThreadSync({
+      harmony: {
+        lookupThreadByDiscordId: async () => { calls.push('lookup'); return null },
+        createThread: async () => { calls.push('create'); throw noThreads() },
+        getThread: async () => null,
+        pairThread: async () => null,
+      } as any,
+      harmonyMessageFor: async () => { calls.push('message lookup'); return null },
+      discordMessageFor: async () => null,
+      starterMessageAuthor: async () => { starterFetches++; return '42' },
+      log: silentLogger,
+    })
+    const t: any = { id: '1300000000000000001', name: 'release notes', ownerId: '77', type: 11, createdTimestamp: Date.now() }
+    const outcome = () => sync.harmonyThreadFor(t, 'h1').then(() => 'relayed', (e: any) => `${e.status} ${e.message}`)
+
+    const outcomes: string[] = []
+    for (let i = 0; i < 5; i++) outcomes.push(await outcome())
+    expect(outcomes).toEqual(Array(5).fill('403 Missing permission in this channel: create_public_threads'))
+    expect(calls).toEqual(['lookup', 'message lookup', 'create'])
+    expect(starterFetches).toBe(1)
+
+    await vi.advanceTimersByTimeAsync(10 * 60_000)
+    await outcome()
+    expect(calls.filter(c => c === 'create')).toHaveLength(2)
+
+    t.name = 'renamed'
+    await outcome()
+    expect(calls.filter(c => c === 'create')).toHaveLength(3)
+  })
+
+  it('its messages stay on Discord: one create, one warning naming the permission, no error lines', async () => {
+    const { rt, runtime, client, channel, h } = await setup()
+    const create = h.createThread.getMockImplementation()!
+    h.createThread.mockRejectedValue(noThreads())
+    const warn = vi.spyOn(rt.log, 'warn')
+    const error = vi.spyOn(rt.log, 'error')
+    const t = fakeThread(client, channel, 'dt-refused', { name: 'Release notes', ownerId: 'du-1' })
+
+    await rt.onDiscordThreadCreate(t)
+    for (let i = 1; i <= 5; i++) {
+      await rt.onDiscordMessage(discordMessage({ id: `dm-r${i}`, channelId: 'dt-refused', channel: t, content: `reply ${i}` }))
+    }
+    expect(h.createThread).toHaveBeenCalledTimes(1)
+    expect(h.lookupThread).toHaveBeenCalledTimes(1)
+    expect(h.sendMessage).not.toHaveBeenCalled()
+    expect(warn.mock.calls.filter(c => String(c[0]).includes('dt-refused'))).toHaveLength(1)
+    expect(warn.mock.calls.find(c => String(c[0]).includes('dt-refused'))![0]).toContain('create_public_threads')
+    expect(error).not.toHaveBeenCalled()
+
+    // Ten minutes on, with the permission granted, the thread and its next message cross.
+    h.createThread.mockImplementation(create)
+    await vi.advanceTimersByTimeAsync(10 * 60_000)
+    await rt.onDiscordMessage(discordMessage({ id: 'dm-r6', channelId: 'dt-refused', channel: t, content: 'granted' }))
+    expect(h.createThread).toHaveBeenCalledTimes(2)
+    expect(h.sendMessage.mock.calls.map(c => [c[0], c[4]])).toEqual([['h1', 'ht-new']])
+    await runtime.stop()
+  })
+
+  it('a reply Harmony refuses in a paired thread holds its later messages for 10 minutes, with one warning', async () => {
+    const { rt, runtime, client, channel, fetchImpl } = await setup()
+    const t = fakeThread(client, channel, 'dt-noreply', { name: 'No replies' })
+    rt.threads.remember('dt-noreply', 'ht-noreply')
+    ;(rt.harmony.sendMessage as any).mockRestore()
+    let refused = true
+    const posts: unknown[] = []
+    const answer = fetchImpl.getMockImplementation()!
+    fetchImpl.mockImplementation(async (url: string | URL, init?: RequestInit) => {
+      if (String(url).endsWith('/api/v1/channels/h1/messages') && init?.method === 'POST') {
+        posts.push(JSON.parse(String(init.body)).thread_id)
+        return refused
+          ? Response.json({ error: 'Missing permission in this channel: send_messages_in_threads' }, { status: 403 })
+          : Response.json({ id: 'hm-granted' })
+      }
+      return answer(url)
+    })
+    const warn = vi.spyOn(rt.log, 'warn')
+    const error = vi.spyOn(rt.log, 'error')
+
+    for (let i = 1; i <= 4; i++) {
+      await rt.onDiscordMessage(discordMessage({ id: `dm-n${i}`, channelId: 'dt-noreply', channel: t, content: `reply ${i}` }))
+    }
+    expect(posts).toEqual(['ht-noreply'])
+    expect(warn.mock.calls.filter(c => String(c[0]).includes('send_messages_in_threads'))).toHaveLength(1)
+    expect(error).not.toHaveBeenCalled()
+
+    refused = false
+    await vi.advanceTimersByTimeAsync(10 * 60_000)
+    await rt.onDiscordMessage(discordMessage({ id: 'dm-n5', channelId: 'dt-noreply', channel: t, content: 'granted' }))
+    expect(posts).toHaveLength(2)
+    expect(rt.discordToHarmonyMessages.get('dm-n5')).toBe('hm-granted')
+    await runtime.stop()
+  })
+})
+
+describe('a 403 of Harmony that names no channel permission', () => {
+  const unread = () => new HarmonyHttpError('Missing permission: send_messages', 403)
+
+  /** A paired thread whose messages Harmony answers as `answers` says, in order; then it takes them. */
+  async function relay(answers: Array<Error | null>) {
+    const ctx = await setup()
+    const t = fakeThread(ctx.client, ctx.channel, 'dt-busy', { name: 'Busy' })
+    ctx.rt.threads.remember('dt-busy', 'ht-busy')
+    ctx.h.sendMessage.mockImplementation(async () => {
+      const answer = answers.shift()
+      if (answer) throw answer
+      return { id: 'hm-ok' }
+    })
+    const warn = vi.spyOn(ctx.rt.log, 'warn')
+    const error = vi.spyOn(ctx.rt.log, 'error')
+    let n = 0
+    /** Relays one message; whether it was sent to Harmony. */
+    const send = async () => {
+      const before = ctx.h.sendMessage.mock.calls.length
+      await ctx.rt.onDiscordMessage(discordMessage({ id: `dm-q${++n}`, channelId: 'dt-busy', channel: t, content: `reply ${n}` }))
+      return ctx.h.sendMessage.mock.calls.length > before
+    }
+    const lines = (spy: typeof warn) => spy.mock.calls.map(c => String(c[0]))
+    return { ...ctx, send, warnings: () => lines(warn).filter(l => l.includes('dt-busy')), errors: () => lines(error) }
+  }
+
+  it('costs its own message alone: the next one is sent', async () => {
+    const { runtime, rt, send, warnings, errors } = await relay([unread()])
+    expect([await send(), await send(), await send()]).toEqual([true, true, true])
+    expect(rt.discordToHarmonyMessages.get('dm-q1')).toBeUndefined()
+    expect(rt.discordToHarmonyMessages.get('dm-q2')).toBe('hm-ok')
+    expect(warnings()).toEqual([])
+    expect(errors()).toEqual(['Failed to bridge Discord → Harmony (dm-q1): Missing permission: send_messages'])
+    await runtime.stop()
+  })
+
+  it('a second in a row holds the thread for 10 minutes; the warning names the answer', async () => {
+    const noReplies = new HarmonyHttpError('Missing permission in this channel: send_messages_in_threads', 403)
+    const { runtime, send, warnings } = await relay([unread(), unread(), noReplies])
+    expect([await send(), await send(), await send()]).toEqual([true, true, false])
+    expect(warnings()).toHaveLength(1)
+    expect(warnings()[0]).toContain('Harmony answered 403')
+    expect(warnings()[0]).toContain('Missing permission: send_messages')
+
+    // Ten minutes on, Harmony names a channel permission: the thread is held at once, logged again.
+    await vi.advanceTimersByTimeAsync(10 * 60_000)
+    expect([await send(), await send()]).toEqual([true, false])
+    expect(warnings()).toHaveLength(2)
+    expect(warnings()[1]).toContain('Missing permission in this channel: send_messages_in_threads')
+    await runtime.stop()
+  })
+
+  it('a message Harmony takes in between starts the count again', async () => {
+    const { runtime, send, warnings } = await relay([unread(), null, unread(), null])
+    expect([await send(), await send(), await send(), await send()]).toEqual([true, true, true, true])
+    expect(warnings()).toEqual([])
+    await runtime.stop()
+  })
+
+  it('a 503 never holds the thread', async () => {
+    const down = () => new HarmonyHttpError('Channel access unavailable', 503)
+    const { runtime, send, warnings } = await relay([down(), down(), down()])
+    expect([await send(), await send(), await send(), await send()]).toEqual([true, true, true, true])
+    expect(warnings()).toEqual([])
+    await runtime.stop()
+  })
+
+  it('a refused creation is one refusal, whoever waited on it: the next message opens the thread', async () => {
+    const { rt, runtime, client, channel, h } = await setup()
+    const t = fakeThread(client, channel, 'dt-late', { name: 'Late', ownerId: 'du-1' })
+    h.createThread.mockRejectedValueOnce(new HarmonyHttpError('Channel not visible to this bot', 403))
+    const message = (i: number) => discordMessage({ id: `dm-w${i}`, channelId: 'dt-late', channel: t, content: `reply ${i}` })
+
+    await Promise.all([rt.onDiscordThreadCreate(t), rt.onDiscordMessage(message(1)), rt.onDiscordMessage(message(2))])
+    expect(h.createThread).toHaveBeenCalledTimes(1)
+    expect(h.sendMessage).not.toHaveBeenCalled()
+
+    await rt.onDiscordMessage(message(3))
+    expect(h.createThread).toHaveBeenCalledTimes(2)
+    expect(h.sendMessage).toHaveBeenCalledTimes(1)
+    await runtime.stop()
+  })
+})
+
+describe('a Harmony thread a moderator locked', () => {
+  it('each Discord message in it is refused once by Harmony: no retry, one warning per thread, no error lines', async () => {
+    const { rt, runtime, client, channel, h, fetchImpl } = await setup()
+    const t = fakeThread(client, channel, 'dt-locked', { name: 'Locked' })
+    rt.threads.remember('dt-locked', 'ht-locked')
+    h.sendMessage.mockRestore()
+    let locked = true
+    const posts: unknown[] = []
+    const answer = fetchImpl.getMockImplementation()!
+    fetchImpl.mockImplementation(async (url: string | URL, init?: RequestInit) => {
+      if (String(url).endsWith('/api/v1/channels/h1/messages') && init?.method === 'POST') {
+        posts.push(JSON.parse(String(init.body)).thread_id)
+        // Harmony 1.9.9, and 1.9.10 for relayed authors: a locked thread takes no relayed message.
+        return locked ? Response.json({ error: 'Thread is locked' }, { status: 403 }) : Response.json({ id: 'hm-after' })
+      }
+      return answer(url)
+    })
+    const warn = vi.spyOn(rt.log, 'warn')
+    const error = vi.spyOn(rt.log, 'error')
+
+    for (let i = 1; i <= 3; i++) {
+      await rt.onDiscordMessage(discordMessage({ id: `dm-l${i}`, channelId: 'dt-locked', channel: t, content: `reply ${i}` }))
+    }
+    expect(posts).toEqual(['ht-locked', 'ht-locked', 'ht-locked'])
+    expect(warn.mock.calls.filter(c => String(c[0]).includes('ht-locked'))).toHaveLength(1)
+    expect(error).not.toHaveBeenCalled()
+
+    // Unlocked on Harmony, the next message lands.
+    locked = false
+    await rt.onDiscordMessage(discordMessage({ id: 'dm-l4', channelId: 'dt-locked', channel: t, content: 'unlocked' }))
+    expect(posts).toHaveLength(4)
+    expect(rt.discordToHarmonyMessages.get('dm-l4')).toBe('hm-after')
     await runtime.stop()
   })
 })

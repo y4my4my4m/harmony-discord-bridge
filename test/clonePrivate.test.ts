@@ -36,6 +36,7 @@ function fakeHarmony(refuse: (op: Op) => boolean = () => false) {
   }
   return {
     ops,
+    hasCapability: (_name: string) => false,
     overrides: (channel: string) => rowsOf(channel),
     async getServerRoles() { return roles.map(r => ({ ...r })) },
     async createRole(_server: string, body: any) {
